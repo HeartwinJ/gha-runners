@@ -4,7 +4,6 @@ package runners
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -181,7 +180,7 @@ func (d *Docker) SelfTest(ctx context.Context) (SelfTestResult, error) {
 		res.Failures, _ = strconv.Atoi(m[1])
 	}
 	if res.Failures < 0 {
-		return res, errors.New("self-test ended without a summary line")
+		return res, fmt.Errorf("self-test ended without a summary line; last output: %s", lastLines(out, 5))
 	}
 	return res, nil
 }
@@ -212,4 +211,12 @@ func (d *Docker) logs(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("read container logs: %w", err)
 	}
 	return strings.TrimSpace(buf.String()), nil
+}
+
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
 }

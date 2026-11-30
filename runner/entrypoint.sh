@@ -32,6 +32,7 @@ for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" | sudo tee /sys/fs/cgr
 sed 's/\(\S\+\)/+\1/g' /sys/fs/cgroup/cgroup.controllers | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
 
 # --- 3. registry mirrors (both fall back to the real registry if the mirror is down), then dockerd.
+sudo mkdir -p /etc/docker
 if [ -n "${GHA_RUNNERS_MIRROR_DOCKER:-}" ]; then
   printf '{\n  "registry-mirrors": ["http://%s"]\n}\n' "$GHA_RUNNERS_MIRROR_DOCKER" | sudo tee /etc/docker/daemon.json >/dev/null
 fi

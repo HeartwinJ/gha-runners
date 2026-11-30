@@ -131,6 +131,11 @@ func (c *Controller) run(ctx context.Context) error {
 			return fmt.Errorf("runner image self-test: %w", err)
 		}
 		if res.Failures != 0 {
+			for _, line := range strings.Split(res.Output, "\n") {
+				if strings.Contains(line, "FAIL") {
+					c.log.Error("self-test", "check", strings.TrimSpace(line))
+				}
+			}
 			return fmt.Errorf("runner image self-test: %d failure(s); no runners will start (see the status page)", res.Failures)
 		}
 		c.log.Info("self-test passed", "duration", res.Duration.Round(time.Second))
