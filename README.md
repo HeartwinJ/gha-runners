@@ -42,7 +42,9 @@ and IO priority than the host's other services.
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.
 - **Updates:** when `actions/runner` publishes a new release, the controller rebuilds the runner
   image on the host, runs its self-test, and switches new runners to it only if the test passes.
-  (GitHub stops assigning jobs to self-hosted runners that fall too far behind.)
+  (GitHub stops assigning jobs to self-hosted runners that fall too far behind.) It also rebuilds
+  weekly for Ubuntu package updates; trigger one by hand with
+  `curl -u x:$PASSWORD -X POST -H 'X-GHA-Runners: 1' http://127.0.0.1:8480/api/rebuild`.
 - **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
   their runners on start). No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.

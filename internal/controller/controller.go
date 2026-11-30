@@ -43,6 +43,7 @@ type Controller struct {
 	safe       Safeguards
 	image      string // runner image new runners start from
 	update     UpdateStatus
+	rebuildNow chan struct{}
 }
 
 // Runner is one runner container started by the controller.
@@ -107,7 +108,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	return &Controller{
 		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
 		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
-		runners: map[string]*Runner{},
+		runners: map[string]*Runner{}, rebuildNow: make(chan struct{}, 1),
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
 	}, nil

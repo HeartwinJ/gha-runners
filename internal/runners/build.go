@@ -33,6 +33,16 @@ func (d *Docker) ImageRunnerVersion(ctx context.Context, ref string) (string, bo
 	return img.Config.Labels[LabelRunnerVersion], true
 }
 
+// ImageCreated returns when an image was built.
+func (d *Docker) ImageCreated(ctx context.Context, ref string) (time.Time, bool) {
+	img, err := d.api.ImageInspect(ctx, ref)
+	if err != nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, img.Created)
+	return t, err == nil
+}
+
 // BuildRunnerImage builds the runner image for an actions/runner version and tags it. The build runs
 // in a short-lived container with the Docker CLI (BuildKit), which reads the build context from the
 // controller's state volume and talks to the host's Docker engine. Returns the build output.

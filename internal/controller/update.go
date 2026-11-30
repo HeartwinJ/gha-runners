@@ -29,7 +29,10 @@ func (c *Controller) loadActiveImage(ctx context.Context) {
 	if saved := strings.TrimSpace(string(b)); err == nil && saved != "" && saved != img {
 		savedVer, ok := c.docker.ImageRunnerVersion(ctx, saved)
 		cfgVer, _ := c.docker.ImageRunnerVersion(ctx, img)
-		if ok && newerOrEqual(savedVer, cfgVer) {
+		savedAt, _ := c.docker.ImageCreated(ctx, saved)
+		cfgAt, _ := c.docker.ImageCreated(ctx, img)
+		// Newer runner version wins; for the same version, the more recently built image.
+		if ok && (!newerOrEqual(cfgVer, savedVer) || (savedVer == cfgVer && savedAt.After(cfgAt))) {
 			img = saved
 		}
 	}
@@ -62,16 +65,37 @@ func (c *Controller) updateLoop(ctx context.Context) {
 	t := time.NewTicker(c.cfg.UpdateEvery)
 	defer t.Stop()
 	for {
-		c.checkUpdate(ctx)
+		// A new release, or the active image is older than RebuildEvery (OS package updates).
+		force := false
+		if created, ok := c.docker.ImageCreated(ctx, c.activeImage()); ok && time.Since(created) > c.cfg.RebuildEvery {
+			force = true
+		}
+		c.checkUpdate(ctx, force)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-c.rebuildNow:
+			c.checkUpdate(ctx, true)
 		}
 	}
 }
 
-func (c *Controller) checkUpdate(ctx context.Context) {
+// RequestRebuild asks the update loop to rebuild and self-test the runner image now. It reports
+// false if auto-update is off or a rebuild is already pending.
+func (c *Controller) RequestRebuild() bool {
+	if !c.cfg.AutoUpdate {
+		return false
+	}
+	select {
+	case c.rebuildNow <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	latest, err := c.rest.LatestRunnerVersion(ctx)
 	c.mu.Lock()
 	c.update.CheckedAt = time.Now()
@@ -87,12 +111,17 @@ func (c *Controller) checkUpdate(ctx context.Context) {
 		c.log.Warn("runner release check failed", "error", err)
 		return
 	}
-	if current != "" && newerOrEqual(current, latest) {
+	if !force && current != "" && newerOrEqual(current, latest) {
 		return
 	}
 	old := c.activeImage()
-	tag := imageRepo(old) + ":" + latest
-	c.alert("actions/runner " + latest + " released (runners have " + orUnknown(current) + "); building " + tag)
+	// A unique tag per build: never retag the image running runners use.
+	tag := imageRepo(old) + ":" + latest + "-" + time.Now().UTC().Format("20060102-1504")
+	if force && newerOrEqual(current, latest) {
+		c.alert("rebuilding the runner image for OS package updates: " + tag)
+	} else {
+		c.alert("actions/runner " + latest + " released (runners have " + orUnknown(current) + "); building " + tag)
+	}
 	c.setUpdateResult("building " + tag)
 	if out, err := c.docker.BuildRunnerImage(ctx, latest, tag); err != nil {
 		c.log.Error("runner image build", "output", lastLines(out, 30))

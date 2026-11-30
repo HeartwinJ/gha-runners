@@ -51,6 +51,7 @@ type Config struct {
 	// Runner image updates
 	AutoUpdate   bool          // rebuild the runner image when actions/runner releases a new version
 	UpdateEvery  time.Duration // how often to check for a new release
+	RebuildEvery time.Duration // rebuild even without a new release once the image is this old
 	StateDir     string        // controller state (active image, build contexts); a Docker volume
 	StateVolume  string        // that volume's name, mounted into the image builder container
 	BuilderImage string        // Docker CLI image used to build runner images
@@ -157,6 +158,11 @@ func Load() (*Config, error) {
 		errs = append(errs, fmt.Errorf("%sUPDATE_EVERY: must be a duration of at least 1m, like 6h", prefix))
 	}
 	c.UpdateEvery = every
+	rebuild, err := time.ParseDuration(get("REBUILD_EVERY", "168h"))
+	if err != nil || rebuild < time.Hour {
+		errs = append(errs, fmt.Errorf("%sREBUILD_EVERY: must be a duration of at least 1h, like 168h", prefix))
+	}
+	c.RebuildEvery = rebuild
 	stuck, err := time.ParseDuration(get("STUCK_AFTER", "10m"))
 	if err != nil || stuck <= 0 {
 		errs = append(errs, fmt.Errorf("%sSTUCK_AFTER: must be a duration like 10m", prefix))

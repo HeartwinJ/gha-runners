@@ -47,6 +47,21 @@ func Handler(c *controller.Controller, password string, log *slog.Logger) http.H
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(c.Snapshot())
 	}))
+	// POST /api/rebuild: rebuild + self-test the runner image now. Requires the X-GHA-Runners header:
+	// browsers can't add it cross-site without a CORS preflight (which this server never approves),
+	// so a malicious page can't trigger it through a browser's saved basic-auth login.
+	mux.HandleFunc("POST /api/rebuild", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-GHA-Runners") == "" {
+			http.Error(w, "missing X-GHA-Runners header", http.StatusForbidden)
+			return
+		}
+		if !c.RequestRebuild() {
+			http.Error(w, "auto-update is off or a rebuild is already pending", http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("rebuild requested; see the status page\n"))
+	}))
 	mux.HandleFunc("GET /{$}", auth(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")

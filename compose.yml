@@ -61,6 +61,7 @@ services:
       GHA_RUNNERS_ALERT_WEBHOOK_URL: ${GHA_RUNNERS_ALERT_WEBHOOK_URL:-}
       GHA_RUNNERS_AUTO_UPDATE: ${GHA_RUNNERS_AUTO_UPDATE:-}
       GHA_RUNNERS_UPDATE_EVERY: ${GHA_RUNNERS_UPDATE_EVERY:-}
+      GHA_RUNNERS_REBUILD_EVERY: ${GHA_RUNNERS_REBUILD_EVERY:-}
       GHA_RUNNERS_STATE_VOLUME: gha-runners-state
       GHA_RUNNERS_NETWORK: gha-runners
       # Services in this stack, as runners reach them. Set a variable to an empty value to turn it off.
