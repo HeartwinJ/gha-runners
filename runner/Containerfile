@@ -1,0 +1,67 @@
+# gha-runners runner image: actions/runner + its own Docker engine, run under Sysbox (no --privileged).
+#   - Docker Compose and ffmpeg downloaded per arch with a pinned sha256 (unknown arch = build fails)
+#   - QEMU x86_64 user-mode emulator: Sysbox gives each container its own binfmt_misc, so the host's
+#     registration is not visible inside; the entrypoint registers this copy in every container
+#   - Nothing deployment-specific is baked in: mirrors and cache server are runtime env vars
+#     (see runner/entrypoint.sh)
+ARG RUNNER_VERSION=2.338.2
+
+# --- QEMU x86_64 emulator from Ubuntu's qemu-user-static.
+FROM ubuntu:24.04 AS qemu
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends qemu-user-static \
+ && mkdir -p /out \
+ && cp -L /usr/libexec/qemu-binfmt/x86_64-binfmt-P /out/x86_64-binfmt-P \
+ && test -x /out/x86_64-binfmt-P
+
+FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
+ARG TARGETARCH
+LABEL io.gha-runners.managed=true \
+      org.opencontainers.image.source=https://github.com/HeartwinJ/gha-runners \
+      org.opencontainers.image.licenses=MIT
+
+USER root
+# iptables/nftables: inner dockerd networking. Rest: GitHub-hosted runner basics the base image lacks
+# (libatomic1: pnpm's standalone binary fails without it).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      iptables nftables libatomic1 build-essential zip xz-utils wget zstd \
+ && rm -rf /var/lib/apt/lists/*
+
+# Docker Compose v2 plugin, pinned per arch.
+ARG COMPOSE_VERSION=v5.7.2
+ARG COMPOSE_SHA256_arm64=e3afd91588e494ff309fced4ad40c5fa93ababe54c1c2eeffe90865719d8d0db
+RUN set -e; case "$TARGETARCH" in \
+      arm64) a=aarch64; sum=$COMPOSE_SHA256_arm64 ;; \
+      *) echo "no compose pin for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
+    cd /tmp && curl -fsSLo compose https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-$a \
+ && echo "$sum  compose" | sha256sum -c - \
+ && install -D -m 755 compose /usr/local/lib/docker/cli-plugins/docker-compose && rm -f compose \
+ && /usr/local/lib/docker/cli-plugins/docker-compose version
+
+# ffmpeg/ffprobe 7.1 (BtbN static build), pinned per arch.
+ARG FFMPEG_RELEASE=autobuild-2026-07-31-14-10
+ARG FFMPEG_VER=n7.1.5-12-g1fdbca85aa
+ARG FFMPEG_SHA256_arm64=a9a50c5782ef5e45306d58d1a9a819015b472d8da30ab6a77f15f571c861a71b
+RUN set -e; case "$TARGETARCH" in \
+      arm64) asset=ffmpeg-${FFMPEG_VER}-linuxarm64-gpl-7.1; sum=$FFMPEG_SHA256_arm64 ;; \
+      *) echo "no ffmpeg pin for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
+    cd /tmp && curl -fsSLO https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE}/$asset.tar.xz \
+ && echo "$sum  $asset.tar.xz" | sha256sum -c - \
+ && tar -xJf $asset.tar.xz \
+ && install -m 755 $asset/bin/ffmpeg $asset/bin/ffprobe /usr/local/bin/ \
+ && rm -rf $asset* \
+ && ffmpeg -hide_banner -version | head -1
+
+# QEMU for x64 binaries/containers inside the runner (registered by the entrypoint).
+COPY --from=qemu /out/x86_64-binfmt-P /usr/libexec/qemu-binfmt/x86_64-binfmt-P
+
+COPY --chmod=755 runner/entrypoint.sh /usr/local/bin/gha-entrypoint
+
+# Inner Docker storage: one anonymous volume per container, removed with `docker rm -v`.
+VOLUME /var/lib/docker
+
+USER runner
+ENV DOCKER_HOST=unix:///var/run/docker.sock \
+    TESTCONTAINERS_RYUK_DISABLED=true
+ENTRYPOINT ["/usr/local/bin/gha-entrypoint"]

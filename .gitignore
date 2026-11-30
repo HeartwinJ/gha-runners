@@ -1,0 +1,5 @@
+# logs written by the scripts
+*.log
+# local settings
+*.env
+!gha-runners.env.example
