@@ -9,8 +9,9 @@ GitHub-hosted runners. The container is removed after the job. The containers ar
 unprivileged user on the host. A systemd slice caps all runners together and gives them lower CPU
 and IO priority than the host's other services.
 
-> **Status: early.** The controller, runner image and stack are new; expect rough edges. Only arm64
-> hosts (for example Ampere / Graviton / Oracle Cloud A1) are supported so far.
+> **Status: early.** The controller, runner image and stack are new; expect rough edges. Runs on
+> arm64 hosts (Ampere / Graviton / Oracle Cloud A1), where it is used in production, and x86_64
+> hosts, which are newer and less tested.
 
 ## How it works
 
@@ -22,10 +23,10 @@ and IO priority than the host's other services.
   restarts are cleaned up automatically. Before taking jobs it runs the runner image's self-test and
   refuses to start runners if anything fails.
 - **Runner image** (`runner/`): the official `ghcr.io/actions/actions-runner` image plus Docker Engine,
-  Docker Compose, build tools, `gh`, `jq`, `yq`, `git-lfs`, ffmpeg, a QEMU x86_64 emulator and x86_64
-  runtime libraries. It sets the same environment as GitHub's `ubuntu-24.04` images (`ImageOS`,
-  `RUNNER_TOOL_CACHE`, …), and its tool cache is pre-filled with Node 24, Go 1.26, Python 3.13 and
-  Temurin 21, so `setup-node`, `setup-go`, `setup-python` and `setup-java` don't download them.
+  Docker Compose, build tools, `gh`, `jq`, `yq`, `git-lfs`, ffmpeg and, on arm64, a QEMU x86_64
+  emulator and x86_64 runtime libraries. It sets the same environment as GitHub's `ubuntu-24.04`
+  images (`ImageOS`, `RUNNER_TOOL_CACHE`, …), and its tool cache is pre-filled with Node 24, Go 1.26,
+  Python 3.13 and Temurin 21, so `setup-node`, `setup-go`, `setup-python` and `setup-java` don't download them.
 - **Isolation:** runner containers use the `sysbox-runc` runtime: user namespaces (container root maps
   to an unprivileged host uid), a private `/proc` and `/sys`, and Docker-in-Docker without
   `--privileged`.
@@ -36,7 +37,7 @@ and IO priority than the host's other services.
   for `actions/cache` and `setup-*` caches (artifacts still go to GitHub), and pull-through registry
   mirrors for Docker Hub and ghcr.io, so each job's fresh Docker engine pulls images from local disk
   after the first time.
-- **x64 on arm64:** QEMU user-mode emulation (Docker's static QEMU 10 build). Sysbox gives every
+- **x64 on arm64 hosts:** QEMU user-mode emulation (Docker's static QEMU 10 build). Sysbox gives every
   container its own `binfmt_misc`, so the entrypoint registers the emulator in each runner. Inside a
   runner, x86_64 programs, `docker run --platform linux/amd64 …` and
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.
@@ -56,7 +57,7 @@ and IO priority than the host's other services.
 
 ## Requirements
 
-- arm64 (aarch64) host, Ubuntu 24.04, kernel 6.8 or newer, cgroup v2
+- arm64 (aarch64) or x86_64 host, Ubuntu 24.04, kernel 6.8 or newer, cgroup v2
 - Docker Engine from Docker's apt repository (not the snap), cgroup driver `systemd`, Compose v2
 - A GitHub organization where you can create a GitHub App
 
@@ -116,7 +117,7 @@ a workflow:
 ```yaml
 jobs:
   build:
-    runs-on: [self-hosted, Linux, ARM64]
+    runs-on: [self-hosted, Linux, ARM64]   # X64 on an x86_64 host (default labels follow the host)
 ```
 
 To reach the status page from elsewhere, create a Cloudflare Tunnel, route a hostname to
@@ -144,7 +145,7 @@ container's environment (from the stack's `.env` or your deployment tool), then
 
 - `nproc` inside a runner reports all host cores, not its CPU limit. Tools that size worker pools
   from it start more workers than they get CPU time for.
-- x64 under QEMU is several times slower than native, and some programs don't run under user-mode
+- On arm64 hosts, x64 under QEMU is several times slower than native, and some programs don't run under user-mode
   emulation at all. Prefer arm64 builds or cross-compilation where you can.
 - A scale set's labels can't be changed in place; changing `GHA_RUNNERS_LABELS` recreates the scale
   set on the next controller start.

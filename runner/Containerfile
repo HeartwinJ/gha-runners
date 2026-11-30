@@ -53,8 +53,10 @@ RUN set -e; case "$TARGETARCH" in \
 # Docker Compose v2 plugin, pinned per arch.
 ARG COMPOSE_VERSION=v5.7.2
 ARG COMPOSE_SHA256_arm64=e3afd91588e494ff309fced4ad40c5fa93ababe54c1c2eeffe90865719d8d0db
+ARG COMPOSE_SHA256_amd64=e14235d9c622c5bd57eb8adeed4a0f7308c7f3862e6812dd843f6fe27f1307cc
 RUN set -e; case "$TARGETARCH" in \
       arm64) a=aarch64; sum=$COMPOSE_SHA256_arm64 ;; \
+      amd64) a=x86_64; sum=$COMPOSE_SHA256_amd64 ;; \
       *) echo "no compose pin for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
     cd /tmp && curl -fsSLo compose https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-$a \
  && echo "$sum  compose" | sha256sum -c - \
@@ -64,10 +66,13 @@ RUN set -e; case "$TARGETARCH" in \
 # GitHub CLI and yq (both on GitHub-hosted runners), pinned per arch.
 ARG GH_VERSION=2.106.0
 ARG GH_SHA256_arm64=5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67
+ARG GH_SHA256_amd64=a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033
 ARG YQ_VERSION=v4.54.3
 ARG YQ_SHA256_arm64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+ARG YQ_SHA256_amd64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
 RUN set -e; case "$TARGETARCH" in \
       arm64) gh_sum=$GH_SHA256_arm64; yq_sum=$YQ_SHA256_arm64 ;; \
+      amd64) gh_sum=$GH_SHA256_amd64; yq_sum=$YQ_SHA256_amd64 ;; \
       *) echo "no gh/yq pin for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
     cd /tmp && curl -fsSLO https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TARGETARCH}.tar.gz \
  && echo "$gh_sum  gh_${GH_VERSION}_linux_${TARGETARCH}.tar.gz" | sha256sum -c - \
@@ -81,8 +86,10 @@ RUN set -e; case "$TARGETARCH" in \
 ARG FFMPEG_RELEASE=autobuild-2026-07-31-14-10
 ARG FFMPEG_VER=n7.1.5-12-g1fdbca85aa
 ARG FFMPEG_SHA256_arm64=a9a50c5782ef5e45306d58d1a9a819015b472d8da30ab6a77f15f571c861a71b
+ARG FFMPEG_SHA256_amd64=c1e6caf48923dd8e6bc5e54d51ba70c321175b8162ae9c414c392990e72f0e79
 RUN set -e; case "$TARGETARCH" in \
       arm64) asset=ffmpeg-${FFMPEG_VER}-linuxarm64-gpl-7.1; sum=$FFMPEG_SHA256_arm64 ;; \
+      amd64) asset=ffmpeg-${FFMPEG_VER}-linux64-gpl-7.1; sum=$FFMPEG_SHA256_amd64 ;; \
       *) echo "no ffmpeg pin for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
     cd /tmp && curl -fsSLO https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_RELEASE}/$asset.tar.xz \
  && echo "$sum  $asset.tar.xz" | sha256sum -c - \
@@ -92,7 +99,9 @@ RUN set -e; case "$TARGETARCH" in \
  && ffmpeg -hide_banner -version | head -1
 
 # QEMU for x64 binaries/containers inside the runner (registered by the entrypoint).
-COPY --from=qemu /usr/bin/qemu-x86_64 /usr/libexec/gha-runners/qemu-x86_64
+# (arm64 only: on x86_64 hosts x64 is native, and the binfmt image has no emulator for its own arch.)
+RUN --mount=type=bind,from=qemu,source=/usr/bin,target=/mnt/qemu set -e; case "$TARGETARCH" in \
+      arm64) install -D -m 755 /mnt/qemu/qemu-x86_64 /usr/libexec/gha-runners/qemu-x86_64 ;; esac
 
 COPY --chmod=755 runner/entrypoint.sh /usr/local/bin/gha-entrypoint
 
@@ -110,41 +119,49 @@ RUN mkdir -p /opt/hostedtoolcache /opt/actionarchivecache \
 # Every archive is pinned by its official sha256.
 ARG NODE_VERSION=24.22.3
 ARG NODE_SHA256_arm64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
+ARG NODE_SHA256_amd64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
 ARG GO_VERSION=1.26.11
 ARG GO_SHA256_arm64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+ARG GO_SHA256_amd64=9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec
 ARG PYTHON_VERSION=3.13.18
 ARG PYTHON_RELEASE=3.13.18-40336726450
 ARG PYTHON_SHA256_arm64=8336b5b058474b8967155a24a5dd164cd6fa14866c009cce599f751e878dfc71
+ARG PYTHON_SHA256_amd64=683005a1465d94d40045f6a1a6eb316885b5f08d3360f7922b44ef58a14a9eed
 ARG TEMURIN_RELEASE=jdk-21.0.13.1+2
-ARG TEMURIN_FILE=OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz
 # Adoptium's semver for that release; setup-java names the folder after it with + replaced by -.
 ARG TEMURIN_SEMVER=21.0.13+100000002.0.LTS
 ARG TEMURIN_SHA256_arm64=8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1
+ARG TEMURIN_SHA256_amd64=bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e
 RUN set -e; case "$TARGETARCH" in \
-      arm64) ;; *) echo "no tool cache pins for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
+      arm64) tca=arm64; jdka=aarch64; nodea=arm64; goa=arm64; pya=arm64; tema=aarch64; \
+             node_sum=$NODE_SHA256_arm64; go_sum=$GO_SHA256_arm64; py_sum=$PYTHON_SHA256_arm64; tem_sum=$TEMURIN_SHA256_arm64 ;; \
+      amd64) tca=x64; jdka=x64; nodea=x64; goa=amd64; pya=x64; tema=x64; \
+             node_sum=$NODE_SHA256_amd64; go_sum=$GO_SHA256_amd64; py_sum=$PYTHON_SHA256_amd64; tem_sum=$TEMURIN_SHA256_amd64 ;; \
+      *) echo "no tool cache pins for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
     tc=/opt/hostedtoolcache; cd /tmp; \
-    curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz; \
-    echo "${NODE_SHA256_arm64}  node-v${NODE_VERSION}-linux-arm64.tar.xz" | sha256sum -c -; \
-    mkdir -p $tc/node/${NODE_VERSION}/arm64; \
-    tar -xJf node-v${NODE_VERSION}-linux-arm64.tar.xz -C $tc/node/${NODE_VERSION}/arm64 --strip-components=1; \
-    touch $tc/node/${NODE_VERSION}/arm64.complete; \
-    curl -fsSLO https://go.dev/dl/go${GO_VERSION}.linux-arm64.tar.gz; \
-    echo "${GO_SHA256_arm64}  go${GO_VERSION}.linux-arm64.tar.gz" | sha256sum -c -; \
-    mkdir -p $tc/go/${GO_VERSION}/arm64; \
-    tar -xzf go${GO_VERSION}.linux-arm64.tar.gz -C $tc/go/${GO_VERSION}/arm64 --strip-components=1; \
-    touch $tc/go/${GO_VERSION}/arm64.complete; \
-    curl -fsSLO https://github.com/actions/python-versions/releases/download/${PYTHON_RELEASE}/python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz; \
-    echo "${PYTHON_SHA256_arm64}  python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz" | sha256sum -c -; \
-    mkdir py && tar -xzf python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz -C py; \
+    curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${nodea}.tar.xz; \
+    echo "${node_sum}  node-v${NODE_VERSION}-linux-${nodea}.tar.xz" | sha256sum -c -; \
+    mkdir -p $tc/node/${NODE_VERSION}/$tca; \
+    tar -xJf node-v${NODE_VERSION}-linux-${nodea}.tar.xz -C $tc/node/${NODE_VERSION}/$tca --strip-components=1; \
+    touch $tc/node/${NODE_VERSION}/$tca.complete; \
+    curl -fsSLO https://go.dev/dl/go${GO_VERSION}.linux-${goa}.tar.gz; \
+    echo "${go_sum}  go${GO_VERSION}.linux-${goa}.tar.gz" | sha256sum -c -; \
+    mkdir -p $tc/go/${GO_VERSION}/$tca; \
+    tar -xzf go${GO_VERSION}.linux-${goa}.tar.gz -C $tc/go/${GO_VERSION}/$tca --strip-components=1; \
+    touch $tc/go/${GO_VERSION}/$tca.complete; \
+    curl -fsSLO https://github.com/actions/python-versions/releases/download/${PYTHON_RELEASE}/python-${PYTHON_VERSION}-linux-24.04-${pya}.tar.gz; \
+    echo "${py_sum}  python-${PYTHON_VERSION}-linux-24.04-${pya}.tar.gz" | sha256sum -c -; \
+    mkdir py && tar -xzf python-${PYTHON_VERSION}-linux-24.04-${pya}.tar.gz -C py; \
     (cd py && AGENT_TOOLSDIRECTORY=$tc RUNNER_TOOL_CACHE=$tc bash ./setup.sh); \
-    test -f $tc/Python/${PYTHON_VERSION}/arm64.complete; \
-    curl -fsSLO "https://github.com/adoptium/temurin21-binaries/releases/download/$(echo ${TEMURIN_RELEASE} | sed 's/+/%2B/')/${TEMURIN_FILE}"; \
-    echo "${TEMURIN_SHA256_arm64}  ${TEMURIN_FILE}" | sha256sum -c -; \
+    test -f $tc/Python/${PYTHON_VERSION}/$tca.complete; \
+    temf="OpenJDK21U-jdk_${tema}_linux_hotspot_$(echo ${TEMURIN_RELEASE#jdk-} | tr + _).tar.gz"; \
+    curl -fsSLO "https://github.com/adoptium/temurin21-binaries/releases/download/$(echo ${TEMURIN_RELEASE} | sed 's/+/%2B/')/$temf"; \
+    echo "${tem_sum}  $temf" | sha256sum -c -; \
     jdk=$tc/Java_Temurin-Hotspot_jdk/$(echo ${TEMURIN_SEMVER} | sed 's/+/-/'); \
-    mkdir -p $jdk/aarch64 && tar -xzf ${TEMURIN_FILE} -C $jdk/aarch64 --strip-components=1 && touch $jdk/aarch64.complete; \
+    mkdir -p $jdk/$jdka && tar -xzf $temf -C $jdk/$jdka --strip-components=1 && touch $jdk/$jdka.complete; \
     rm -rf /tmp/*; chown -R runner:runner $tc; \
-    $tc/node/${NODE_VERSION}/arm64/bin/node --version; $tc/go/${GO_VERSION}/arm64/bin/go version; \
-    $tc/Python/${PYTHON_VERSION}/arm64/bin/python3 --version; $jdk/aarch64/bin/java -version
+    $tc/node/${NODE_VERSION}/$tca/bin/node --version; $tc/go/${GO_VERSION}/$tca/bin/go version; \
+    $tc/Python/${PYTHON_VERSION}/$tca/bin/python3 --version; $jdk/$jdka/bin/java -version
 ENV ImageOS=ubuntu24 \
     ImageVersion=${IMAGE_VERSION} \
     RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
@@ -168,8 +185,9 @@ RUN set -e; f=/usr/share/gha-runners/SOFTWARE.md; mkdir -p "$(dirname $f)"; tc=/
       echo "| gcc | $(v gcc --version) |"; echo "| make | $(v make --version) |"; \
       echo "| python3 (system) | $(v python3 --version) |"; \
       echo "| ffmpeg | $(v ffmpeg -hide_banner -version) |"; \
-      echo "| QEMU x86_64 (binfmt) | $(v /usr/libexec/gha-runners/qemu-x86_64 --version) |"; \
-      echo "| x86_64 libraries | libc6 $(dpkg-query -W -f='${Version}' libc6:amd64) |"; \
+      if [ -x /usr/libexec/gha-runners/qemu-x86_64 ]; then \
+        echo "| QEMU x86_64 (binfmt) | $(v /usr/libexec/gha-runners/qemu-x86_64 --version) |"; \
+        echo "| x86_64 libraries | libc6 $(dpkg-query -W -f='${Version}' libc6:amd64) |"; fi; \
       for t in node go Python Java_Temurin-Hotspot_jdk; do \
         for d in $tc/$t/*/; do [ -d "$d" ] && echo "| tool cache: $t | $(basename $d) |"; done; done; \
     } > $f; cat $f

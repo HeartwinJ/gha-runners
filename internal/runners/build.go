@@ -119,7 +119,7 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 // BuildKit container is stopped after each build. Args: runner version, context dir, tag.
 const builderScript = `set -e
 docker buildx inspect gha-runners >/dev/null 2>&1 || docker buildx create --name gha-runners --driver docker-container >/dev/null
-docker buildx build --builder gha-runners --load --progress=plain --platform linux/arm64 \
+docker buildx build --builder gha-runners --load --progress=plain \
   --build-arg RUNNER_VERSION="$1" -f "$2/runner/Containerfile" -t "$3" "$2"
 docker buildx prune --builder gha-runners --force --max-used-space 4gb >/dev/null 2>&1 \
   || docker buildx prune --builder gha-runners --force --keep-storage 4gb >/dev/null 2>&1 || true

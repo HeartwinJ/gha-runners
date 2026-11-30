@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Host prerequisites for gha-runners (arm64 Ubuntu 24.04 with Docker from Docker's apt repo).
-#   1. QEMU x86_64 binfmt handler with the F (fix-binary) flag (persists across reboots)
+# Host prerequisites for gha-runners (arm64 or x86_64 Ubuntu 24.04 with Docker from Docker's apt repo).
+#   1. QEMU binfmt handlers (x86_64 on arm64 hosts) with the F (fix-binary) flag (persist across reboots)
 #   2. Sysbox CE (sha256-verified .deb): runs runner containers with Docker inside, without --privileged
 #   3. gha-runners.slice: one parent cgroup capping all runner containers together
 #   4. Smoke tests (alpine only)
@@ -21,9 +21,13 @@ set -euo pipefail
 . "$(dirname "$0")/../lib/env.sh"; gha_load_env
 
 SYSBOX_VERSION=0.7.2
-SYSBOX_DEB="sysbox-ce_${SYSBOX_VERSION}.linux_arm64.deb"
+case "$(uname -m)" in
+  aarch64) ARCH=arm64; SYSBOX_SHA256=b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9 ;;
+  x86_64)  ARCH=amd64; SYSBOX_SHA256=50cde0e1124c2f028792ca66ab6b3949730ec38768dca1ef93d669802275ddd9 ;;
+  *) echo "unsupported architecture $(uname -m) (supported: aarch64, x86_64)" >&2; exit 1 ;;
+esac
+SYSBOX_DEB="sysbox-ce_${SYSBOX_VERSION}.linux_${ARCH}.deb"
 SYSBOX_URL="https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/${SYSBOX_DEB}"
-SYSBOX_SHA256=b565c1ae4fbd4df4892e771edf121e4308db5b4699402b45768d00cda52ea2e9
 
 SLICE_CPU_QUOTA=${GHA_RUNNERS_SLICE_CPU_QUOTA:-300%}
 SLICE_MEMORY_MAX=${GHA_RUNNERS_SLICE_MEMORY_MAX:-14G}
@@ -45,7 +49,6 @@ say "Preflight checks"
 [[ $EUID -eq 0 ]] || die "run with sudo"
 echo "    settings file: ${GHA_RUNNERS_ENV_LOADED:-none (defaults/environment only)}"
 command -v jq >/dev/null || { apt-get update -qq && apt-get install -y -qq jq >/dev/null; }
-[[ $(uname -m) == aarch64 ]] || die "only arm64 (aarch64) hosts are supported so far, got $(uname -m)"
 . /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die "expected Ubuntu 24.04, got $PRETTY_NAME"
 kver=$(uname -r | cut -d- -f1)
@@ -111,11 +114,15 @@ say "1/4 QEMU x86_64 binfmt (qemu-user-static)"
 apt-get update -qq
 apt-get install -y -qq jq qemu-user-static >/dev/null
 systemctl restart systemd-binfmt
-f=/proc/sys/fs/binfmt_misc/qemu-x86_64
-[[ -f $f ]] || die "$f not registered after installing qemu-user-static"
-sed 's/^/    /' "$f"
-grep -Eq '^flags: .*F' "$f" || die "qemu-x86_64 handler lacks the F flag; it won't work inside containers"
-ok "qemu-x86_64 registered with F flag"
+if [[ $ARCH == arm64 ]]; then
+  f=/proc/sys/fs/binfmt_misc/qemu-x86_64
+  [[ -f $f ]] || die "$f not registered after installing qemu-user-static"
+  sed 's/^/    /' "$f"
+  grep -Eq '^flags: .*F' "$f" || die "qemu-x86_64 handler lacks the F flag; it won't work inside containers"
+  ok "qemu-x86_64 registered with F flag"
+else
+  ok "x86_64 host: x64 runs natively (QEMU handlers for other architectures installed)"
+fi
 
 # ---------------------------------------------------------------- 2. sysbox
 if [[ -z ${SKIP_SYSBOX:-} ]]; then
@@ -187,17 +194,17 @@ say "4/4 Smoke tests"
 t() { local name=$1; shift; printf '    %-48s ' "$name"; if out=$("$@" 2>&1); then echo "PASS  ${out//$'\n'/ | }"; else echo "FAIL  ${out//$'\n'/ | }"; FAILS=$((FAILS+1)); fi; }
 FAILS=0
 had_alpine=$(docker image inspect alpine:3.20 >/dev/null 2>&1 && echo yes || echo no)
-t "runc: arm64 container"                docker run --rm --platform linux/arm64 alpine:3.20 uname -m
-t "runc: amd64 container via QEMU"       docker run --rm --platform linux/amd64 alpine:3.20 uname -m
-t "sysbox: container starts"             docker run --rm --runtime=sysbox-runc --platform linux/arm64 alpine:3.20 sh -c 'uname -m; id -u'
-t "sysbox: root is mapped (not host 0)"  docker run --rm --runtime=sysbox-runc --platform linux/arm64 alpine:3.20 cat /proc/self/uid_map
-t "sysbox: memory.max seen inside"       docker run --rm --runtime=sysbox-runc --memory 256m --platform linux/arm64 alpine:3.20 cat /sys/fs/cgroup/memory.max
+t "runc: native container"               docker run --rm --platform linux/$ARCH alpine:3.20 uname -m
+[[ $ARCH == arm64 ]] && t "runc: amd64 container via QEMU" docker run --rm --platform linux/amd64 alpine:3.20 uname -m
+t "sysbox: container starts"             docker run --rm --runtime=sysbox-runc --platform linux/$ARCH alpine:3.20 sh -c 'uname -m; id -u'
+t "sysbox: root is mapped (not host 0)"  docker run --rm --runtime=sysbox-runc --platform linux/$ARCH alpine:3.20 cat /proc/self/uid_map
+t "sysbox: memory.max seen inside"       docker run --rm --runtime=sysbox-runc --memory 256m --platform linux/$ARCH alpine:3.20 cat /sys/fs/cgroup/memory.max
 # Sysbox gives every container its own binfmt_misc (kernel >= 6.7), so the host's QEMU handler is not
 # visible inside; the runner image ships QEMU and registers it itself. Not tested here.
 # Slice placement and limits, checked from the HOST side (inside, the cgroup namespace hides the path).
 slice_check() {
   local cid pid cg mem
-  cid=$(docker run -d --runtime=sysbox-runc --cgroup-parent=gha-runners.slice --memory 256m --platform linux/arm64 alpine:3.20 sleep 60)
+  cid=$(docker run -d --runtime=sysbox-runc --cgroup-parent=gha-runners.slice --memory 256m --platform linux/$ARCH alpine:3.20 sleep 60)
   pid=$(docker inspect -f '{{.State.Pid}}' "$cid")
   # systemd treats '-' in slice names as nesting: gha-runners.slice lives at /gha.slice/gha-runners.slice.
   # Sysbox adds an init.scope leaf inside the container's cgroup; the limit sits on its parent scope.

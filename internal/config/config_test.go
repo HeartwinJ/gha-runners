@@ -28,7 +28,7 @@ func TestDefaults(t *testing.T) {
 	if c.GitHubURL != "https://github.com/my-org" || c.MaxRunners != 2 || c.Memory != 7<<30 || c.Shm != 2<<30 || c.CPUs != 2 {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
-	if strings.Join(c.Labels, ",") != "self-hosted,Linux,ARM64" || c.Runtime != "sysbox-runc" || !c.SelfTest {
+	if strings.Join(c.Labels, ",") != defaultLabels() || c.Runtime != "sysbox-runc" || !c.SelfTest {
 		t.Fatalf("unexpected defaults: %+v", c)
 	}
 	if len(c.RunnerEnv) != 0 {

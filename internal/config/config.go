@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -128,7 +129,7 @@ func Load() (*Config, error) {
 		AppClientID:   get("GITHUB_APP_CLIENT_ID", get("GITHUB_APP_ID", "")),
 		AppPrivateKey: privateKey(secret("GITHUB_APP_PRIVATE_KEY")),
 		ScaleSetName:  get("SCALE_SET_NAME", "gha-runners"),
-		Labels:        splitList(get("LABELS", "self-hosted,Linux,ARM64")),
+		Labels:        splitList(get("LABELS", defaultLabels())),
 		RunnerGroup:   get("RUNNER_GROUP", "default"),
 		MaxRunners:    int(integer("MAX_RUNNERS", 2)),
 		Image:         get("IMAGE", "localhost/gha-runner:dev"),
@@ -241,6 +242,14 @@ func readEnvFile(path string) (map[string]string, error) {
 		out[k] = v
 	}
 	return out, nil
+}
+
+// defaultLabels matches GitHub's own label for the host's architecture.
+func defaultLabels() string {
+	if runtime.GOARCH == "amd64" {
+		return "self-hosted,Linux,X64"
+	}
+	return "self-hosted,Linux,ARM64"
 }
 
 func splitList(s string) []string {

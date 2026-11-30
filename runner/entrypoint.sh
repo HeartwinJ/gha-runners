@@ -16,6 +16,7 @@ set -euo pipefail
 # image. P = preserve argv[0], O = pass an open fd, F = kernel opens the interpreter now, so it also works
 # inside inner containers.
 register_x64() {
+  [ "$(uname -m)" = x86_64 ] && return 0   # x86_64 host: x64 runs natively, nothing to emulate
   local d=/proc/sys/fs/binfmt_misc qemu=/usr/libexec/gha-runners/qemu-x86_64
   [ -x "$qemu" ] || { echo "binfmt: $qemu missing, x64 disabled" >&2; return 0; }
   [ -e "$d/register" ] || sudo mount -t binfmt_misc binfmt_misc "$d" 2>/dev/null \
@@ -66,7 +67,7 @@ if [ "${1:-}" = "self-test" ]; then
   ffmpeg -hide_banner -version 2>/dev/null | head -1 | grep -q 'version n7' && ok "ffmpeg 7.x" || bad "ffmpeg 7.x"
   [ "${ImageOS:-}" = ubuntu24 ] && [ -w "${RUNNER_TOOL_CACHE:-/nonexistent}" ] && ok "ImageOS=$ImageOS, tool cache $RUNNER_TOOL_CACHE writable" || bad "hosted-runner environment (ImageOS/RUNNER_TOOL_CACHE)"
   for t in node go Python Java_Temurin-Hotspot_jdk; do
-    v=$(cd "${RUNNER_TOOL_CACHE:-/nonexistent}/$t" 2>/dev/null && for d in */; do [ -e "$d"arm64.complete ] || [ -e "$d"aarch64.complete ] && printf '%s ' "${d%/}"; done)
+    v=$(cd "${RUNNER_TOOL_CACHE:-/nonexistent}/$t" 2>/dev/null && for d in */; do { [ -e "$d"arm64.complete ] || [ -e "$d"aarch64.complete ] || [ -e "$d"x64.complete ]; } && printf '%s ' "${d%/}"; done)
     [ -n "$v" ] && ok "tool cache $t: $v" || bad "tool cache $t missing"
   done
   for t in gh yq jq git-lfs; do command -v "$t" >/dev/null && ok "$t: $("$t" --version 2>&1 | head -1)" || bad "$t missing"; done
@@ -119,8 +120,9 @@ YML
 
   # x64 emulation inside the runner
   f=/proc/sys/fs/binfmt_misc/qemu-x86_64
-  if [ -e "$f" ]; then
-    ok "binfmt qemu-x86_64 registered in this container ($(grep -E '^(enabled|flags)' "$f" | tr '\n' ' '))"
+  if [ "$(uname -m)" = x86_64 ] || [ -e "$f" ]; then
+    if [ "$(uname -m)" = x86_64 ]; then skip "binfmt qemu-x86_64 (x86_64 host: native)"
+    else ok "binfmt qemu-x86_64 registered in this container ($(grep -E '^(enabled|flags)' "$f" | tr '\n' ' '))"; fi
     a=$(timeout 180 docker run --rm --platform linux/amd64 docker.io/library/alpine:3 uname -m 2>&1 | tail -1 || true)
     [ "$a" = x86_64 ] && ok "linux/amd64 container in inner docker (uname -m = x86_64)" || bad "amd64 container ($a)"
     d2=$(mktemp -d); printf 'FROM docker.io/library/alpine:3\nRUN uname -m > /arch\n' > "$d2/Dockerfile"
