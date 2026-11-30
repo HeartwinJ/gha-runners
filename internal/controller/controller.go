@@ -19,6 +19,7 @@ import (
 	"github.com/actions/scaleset/listener"
 
 	"github.com/HeartwinJ/gha-runners/internal/config"
+	"github.com/HeartwinJ/gha-runners/internal/github"
 	"github.com/HeartwinJ/gha-runners/internal/runners"
 )
 
@@ -31,6 +32,7 @@ type Controller struct {
 	log    *slog.Logger
 	docker *runners.Docker
 	gh     *scaleset.Client
+	rest   *github.Client // stuck-job check
 
 	mu         sync.Mutex
 	status     Status
@@ -38,6 +40,7 @@ type Controller struct {
 	jobs       []Job              // most recent first
 	scaleSetID int
 	lastStats  *scaleset.RunnerScaleSetStatistic
+	safe       Safeguards
 }
 
 // Runner is one runner container started by the controller.
@@ -47,6 +50,7 @@ type Runner struct {
 	Started     time.Time
 	Job         *Job
 	Finishing   time.Time // set when its job completed; the container is being removed
+	Adopted     bool      // started by an earlier controller run; its job (if any) is unknown here
 }
 
 // Job is a job handled by one of our runners.
@@ -68,6 +72,7 @@ type Status struct {
 	Stats      scaleset.RunnerScaleSetStatistic
 	Runners    []Runner
 	Jobs       []Job
+	Safeguards Safeguards
 	Since      time.Time
 	Version    string
 }
@@ -92,8 +97,13 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	if err != nil {
 		return nil, fmt.Errorf("github client: %w", err)
 	}
+	rest, err := github.New(cfg.GitHubURL, cfg.AppClientID, cfg.AppInstallationID, cfg.AppPrivateKey)
+	if err != nil {
+		return nil, fmt.Errorf("github REST client: %w", err)
+	}
 	return &Controller{
-		cfg: cfg, log: log, docker: d, gh: gh,
+		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
+		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
 		runners: map[string]*Runner{},
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
@@ -117,7 +127,7 @@ func (c *Controller) run(ctx context.Context) error {
 	if err := c.docker.CleanupSelfTests(ctx); err != nil {
 		return fmt.Errorf("remove old self-test containers: %w", err)
 	}
-	if err := c.removeOrphans(ctx); err != nil {
+	if err := c.adoptRunners(ctx); err != nil {
 		return err
 	}
 
@@ -153,7 +163,9 @@ func (c *Controller) run(ctx context.Context) error {
 	c.gh.SetSystemInfo(scaleset.SystemInfo{System: "gha-runners", Version: Version, ScaleSetID: ss.ID})
 	c.setPhase("running", "")
 
+	c.updateDisk()
 	go c.reapLoop(ctx)
+	go c.watchQueue(ctx)
 	return c.listen(ctx, ss.ID)
 }
 
@@ -274,6 +286,9 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	}
 	ssID := c.scaleSetID
 	c.mu.Unlock()
+	if have < want && c.diskLow() {
+		return nil // jobs wait in the queue until disk space is freed (alerted by updateDisk)
+	}
 	for ; have < want; have++ {
 		name := c.cfg.ScaleSetName + "-" + randomHex(4)
 		jit, err := c.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, ssID)
@@ -380,6 +395,7 @@ func (c *Controller) reapLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		c.updateDisk()
 		if err := c.reap(ctx); err != nil && ctx.Err() == nil {
 			c.log.Error("reap", "error", err)
 		}
@@ -418,7 +434,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			reason = "still present after its job"
 		case ct.State == "exited" || ct.State == "dead":
 			reason = "container " + ct.State
-		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout:
+		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout && !c.docker.RunnerBusy(ctx, ct.ID):
 			reason = "idle without a job"
 		default:
 			continue
@@ -448,14 +464,23 @@ func (c *Controller) reap(ctx context.Context) error {
 	return nil
 }
 
-// removeOrphans cleans up runner containers and registrations from an earlier controller run.
-func (c *Controller) removeOrphans(ctx context.Context) error {
+// adoptRunners takes over the runners of an earlier controller run (a redeploy or restart must not
+// kill running jobs): running containers are tracked again and finish their job normally; stopped
+// ones are removed together with their registration.
+func (c *Controller) adoptRunners(ctx context.Context) error {
 	list, err := c.docker.List(ctx)
 	if err != nil {
 		return fmt.Errorf("list runner containers: %w", err)
 	}
 	for _, ct := range list {
-		c.log.Info("removing runner left from an earlier run", "runner", ct.RunnerName, "state", ct.State)
+		if ct.State == "running" {
+			c.mu.Lock()
+			c.runners[ct.RunnerName] = &Runner{Name: ct.RunnerName, ContainerID: ct.ID, Started: ct.Created, Adopted: true}
+			c.mu.Unlock()
+			c.log.Info("adopted runner from an earlier run", "runner", ct.RunnerName)
+			continue
+		}
+		c.log.Info("removing stopped runner from an earlier run", "runner", ct.RunnerName, "state", ct.State)
 		if err := c.docker.Remove(ctx, ct.ID); err != nil {
 			return fmt.Errorf("remove runner container %s: %w", ct.RunnerName, err)
 		}
@@ -499,6 +524,8 @@ func (c *Controller) Snapshot() Status {
 	}
 	slices.SortFunc(s.Runners, func(a, b Runner) int { return a.Started.Compare(b.Started) })
 	s.Jobs = slices.Clone(c.jobs)
+	s.Safeguards = c.safe
+	s.Safeguards.Queued = slices.Clone(c.safe.Queued)
 	return s
 }
 

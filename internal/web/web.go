@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -63,6 +64,12 @@ var page = template.Must(template.New("status").Funcs(template.FuncMap{
 		}
 		return time.Since(t).Round(time.Second).String() + " ago"
 	},
+	"gib": func(b int64) string {
+		if b < 0 {
+			return "unknown"
+		}
+		return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30))
+	},
 	"dur": func(a, b time.Time) string {
 		if a.IsZero() || b.IsZero() {
 			return "-"
@@ -88,11 +95,18 @@ th{color:var(--muted);font-weight:500}.muted{color:var(--muted)}.ok{color:var(--
 · <span class="muted">max runners</span> {{.MaxRunners}} · <span class="muted">image</span> {{.Image}} · <span class="muted">up</span> {{ago .Since}}</p>
 <p><span class="muted">GitHub:</span> {{.Stats.TotalAvailableJobs}} waiting · {{.Stats.TotalAssignedJobs}} assigned · {{.Stats.TotalRunningJobs}} running ·
 {{.Stats.TotalRegisteredRunners}} runners registered ({{.Stats.TotalBusyRunners}} busy)</p>
+{{with .Safeguards}}<p><span class="muted">Disk free:</span> <span class="{{if .DiskLow}}bad{{else}}ok{{end}}">{{gib .DiskFree}}</span>
+<span class="muted">(runners start above {{gib .MinFreeDisk}})</span>{{if .DiskLow}} <strong class="bad">— disk low, no new runners start</strong>{{end}}
+· <span class="muted">matching jobs queued:</span> {{len .Queued}}{{if .Stuck}} <strong class="bad">({{.Stuck}} waiting over {{.StuckAfter}})</strong>{{end}}
+<span class="muted">checked {{ago .CheckedAt}}</span>{{if .CheckError}} <span class="bad">check failed: {{.CheckError}}</span>{{end}}</p>
+{{if .Queued}}<div class="wrap"><table><tr><th>Waiting since</th><th>Repository</th><th>Workflow</th><th>Job</th></tr>
+{{range .Queued}}<tr><td>{{ago .Created}}</td><td>{{.Repo}}</td><td>{{.Workflow}}</td><td><a href="{{.URL}}">{{.Name}}</a></td></tr>{{end}}
+</table></div>{{end}}{{end}}
 {{with .SelfTest}}<p><span class="muted">Image self-test:</span> <span class="{{if eq .Failures 0}}ok{{else}}bad{{end}}">{{.Failures}} failure(s)</span> in {{.Duration}}</p>
 {{if ne .Failures 0}}<pre>{{.Output}}</pre>{{end}}{{end}}
 <h2>Runners</h2>
 {{if .Runners}}<div class="wrap"><table><tr><th>Runner</th><th>Started</th><th>Job</th></tr>
-{{range .Runners}}<tr><td>{{.Name}}{{if not .Finishing.IsZero}} <span class="muted">(finishing)</span>{{end}}</td><td>{{ago .Started}}</td><td>{{with .Job}}{{.Repo}} · {{.Workflow}} · {{.Name}}{{else}}<span class="muted">waiting for its job</span>{{end}}</td></tr>{{end}}
+{{range .Runners}}<tr><td>{{.Name}}{{if not .Finishing.IsZero}} <span class="muted">(finishing)</span>{{end}}{{if .Adopted}} <span class="muted">(adopted)</span>{{end}}</td><td>{{ago .Started}}</td><td>{{with .Job}}{{.Repo}} · {{.Workflow}} · {{.Name}}{{else}}<span class="muted">{{if .Adopted}}job unknown (from before a restart){{else}}waiting for its job{{end}}</span>{{end}}</td></tr>{{end}}
 </table></div>{{else}}<p class="muted">None running.</p>{{end}}
 <h2>Recent jobs</h2>
 {{if .Jobs}}<div class="wrap"><table><tr><th>Finished</th><th>Repository</th><th>Workflow</th><th>Job</th><th>Result</th><th>Queued</th><th>Ran</th></tr>

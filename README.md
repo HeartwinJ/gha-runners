@@ -39,8 +39,12 @@ and IO priority than the host's other services.
   container its own `binfmt_misc`, so the entrypoint registers the emulator in each runner. Inside a
   runner, x86_64 programs, `docker run --platform linux/amd64 …` and
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.
-- **Status page:** runners, current and recent jobs with their results and queue times, behind a
-  password. Optionally published through a Cloudflare Tunnel.
+- **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
+  their runners on start). No new runners start while free disk is below a minimum. Jobs for these
+  labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
+- **Status page:** runners, current, queued and recent jobs with their results and queue times, free
+  disk, behind a password. Optionally published through a Cloudflare Tunnel. Alerts also go to the
+  log and, optionally, a Slack/Discord-style webhook.
 
 ## Requirements
 

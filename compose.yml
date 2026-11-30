@@ -28,6 +28,8 @@ services:
       dockerfile: cmd/gha-runners/Containerfile
     image: localhost/gha-runners-controller:dev
     restart: unless-stopped
+    # Stopping the controller leaves running runners alone; the next start adopts them.
+    stop_grace_period: 30s
     depends_on:
       runner-image: { condition: service_completed_successfully }
       cache: { condition: service_started }
@@ -54,6 +56,9 @@ services:
       GHA_RUNNERS_RUNNER_CPU_SHARES: ${GHA_RUNNERS_RUNNER_CPU_SHARES:-}
       GHA_RUNNERS_SELFTEST: ${GHA_RUNNERS_SELFTEST:-}
       GHA_RUNNERS_LOG_LEVEL: ${GHA_RUNNERS_LOG_LEVEL:-}
+      GHA_RUNNERS_MIN_FREE_DISK: ${GHA_RUNNERS_MIN_FREE_DISK:-}
+      GHA_RUNNERS_STUCK_AFTER: ${GHA_RUNNERS_STUCK_AFTER:-}
+      GHA_RUNNERS_ALERT_WEBHOOK_URL: ${GHA_RUNNERS_ALERT_WEBHOOK_URL:-}
       GHA_RUNNERS_NETWORK: gha-runners
       # Services in this stack, as runners reach them. Set a variable to an empty value to turn it off.
       GHA_RUNNERS_MIRROR_DOCKER: ${GHA_RUNNERS_MIRROR_DOCKER-mirror-docker:5000}
@@ -62,6 +67,8 @@ services:
     volumes:
       # The controller creates runner containers on the host's Docker engine (root-equivalent access).
       - /var/run/docker.sock:/var/run/docker.sock
+      # Also used to measure free disk (GHA_RUNNERS_MIN_FREE_DISK): keep it on the same filesystem
+      # as Docker's data.
       - ${GHA_RUNNERS_CONFIG_DIR:-/etc/gha-runners}:/etc/gha-runners:ro
     ports:
       # Status page on the host's loopback only; use the tunnel profile to reach it from outside.

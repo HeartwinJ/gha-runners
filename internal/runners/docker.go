@@ -113,6 +113,17 @@ func (d *Docker) StartRunner(ctx context.Context, runnerName, jitConfig string) 
 	return created.ID, nil
 }
 
+// RunnerBusy reports whether the runner in the container has started a job (from its log), for
+// runners whose JobStarted message the controller did not see (e.g. adopted after a restart).
+// On any error it answers true, so callers never remove a runner they can't check.
+func (d *Docker) RunnerBusy(ctx context.Context, id string) bool {
+	out, err := d.logs(ctx, id)
+	if err != nil {
+		return true
+	}
+	return strings.Contains(out, "Running job: ")
+}
+
 // WaitExit waits up to timeout for the container to stop on its own. It reports whether it did.
 func (d *Docker) WaitExit(ctx context.Context, id string, timeout time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, timeout)

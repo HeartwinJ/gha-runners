@@ -41,6 +41,13 @@ type Config struct {
 	SelfTest     bool
 	RunnerEnv    []string // passed to every runner (mirrors, cache server)
 
+	// Safeguards
+	MinFreeDisk  int64         // don't start runners below this much free disk
+	DiskPath     string        // a path on the filesystem holding Docker's data
+	StuckAfter   time.Duration // a matching job queued this long is reported
+	CheckEvery   time.Duration // how often to look for stuck jobs
+	AlertWebhook string        // optional: POST alerts here (Slack/Discord-style JSON)
+
 	// Controller
 	Listen     string
 	UIPassword string
@@ -129,7 +136,16 @@ func Load() (*Config, error) {
 		UIPassword:    secret("UI_PASSWORD"),
 		LogLevel:      get("LOG_LEVEL", "info"),
 		ReapEvery:     30 * time.Second,
+		MinFreeDisk:   bytes("MIN_FREE_DISK", "15g"),
+		DiskPath:      get("DISK_PATH", "/etc/gha-runners"),
+		AlertWebhook:  secret("ALERT_WEBHOOK_URL"),
+		CheckEvery:    5 * time.Minute,
 	}
+	stuck, err := time.ParseDuration(get("STUCK_AFTER", "10m"))
+	if err != nil || stuck <= 0 {
+		errs = append(errs, fmt.Errorf("%sSTUCK_AFTER: must be a duration like 10m", prefix))
+	}
+	c.StuckAfter = stuck
 	c.AppInstallationID = integer("GITHUB_APP_INSTALLATION_ID", 0)
 	cpus, err := strconv.ParseFloat(get("RUNNER_CPUS", "2"), 64)
 	if err != nil || cpus <= 0 {
