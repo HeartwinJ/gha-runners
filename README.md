@@ -23,7 +23,7 @@ and IO priority than the host's other services.
   `--privileged`.
 - **Resource limits:** each runner has its own CPU/memory/process limits, and all runners sit in
   `gha-runners.slice`, a systemd slice with a combined ceiling and low CPU/IO weight.
-- **x64 on arm64:** QEMU user-mode emulation. Sysbox gives every container its own `binfmt_misc`,
+- **x64 on arm64:** QEMU user-mode emulation (Docker's static QEMU 10 build). Sysbox gives every container its own `binfmt_misc`,
   so the host's QEMU registration isn't visible inside; the entrypoint registers the emulator in each
   runner. Inside a runner, x86_64 programs, `docker run --platform linux/amd64 …` and
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.

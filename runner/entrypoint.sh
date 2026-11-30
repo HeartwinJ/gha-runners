@@ -12,10 +12,11 @@
 #   SELFTEST_HOLD=<secs>       self-test only: sleep after the summary so the host can inspect the container
 set -euo pipefail
 
-# --- 1. x64 emulation. Same handler as Ubuntu's qemu-user-static (magic/mask/flags POF), with the
-# interpreter shipped in this image. F = kernel opens the interpreter now, so it also works in inner containers.
+# --- 1. x64 emulation: the standard qemu-x86_64 handler (magic/mask) with the static QEMU shipped in this
+# image. P = preserve argv[0], O = pass an open fd, F = kernel opens the interpreter now, so it also works
+# inside inner containers.
 register_x64() {
-  local d=/proc/sys/fs/binfmt_misc qemu=/usr/libexec/qemu-binfmt/x86_64-binfmt-P
+  local d=/proc/sys/fs/binfmt_misc qemu=/usr/libexec/gha-runners/qemu-x86_64
   [ -x "$qemu" ] || { echo "binfmt: $qemu missing, x64 disabled" >&2; return 0; }
   [ -e "$d/register" ] || sudo mount -t binfmt_misc binfmt_misc "$d" 2>/dev/null \
     || { echo "binfmt: cannot mount binfmt_misc, x64 disabled" >&2; return 0; }
@@ -119,6 +120,8 @@ YML
     if timeout 600 docker buildx build -q --platform linux/amd64 -t st-x64 --load "$d2" >/dev/null 2>&1 \
        && [ "$(docker run --rm --platform linux/amd64 st-x64 cat /arch 2>/dev/null)" = x86_64 ]
     then ok "buildx --platform linux/amd64 build (RUN step emulated)"; else bad "emulated amd64 build"; fi
+    a=$(timeout 300 docker run --rm --platform linux/amd64 docker.io/library/node:24-alpine node -e 'console.log(process.arch)' 2>&1 | tail -1 || true)
+    [ "$a" = x64 ] && ok "Node 24 runs under x64 emulation (process.arch = x64)" || bad "Node 24 under x64 emulation ($a)"
     # x64 glibc program run directly in the runner (needs the image's amd64 multiarch libraries)
     d3=$(mktemp -d); c=$(docker create --platform linux/amd64 docker.io/library/busybox:1.37.0-glibc 2>/dev/null || true)
     [ -n "$c" ] && docker cp -q "$c:/bin/busybox" "$d3/busybox" 2>/dev/null; [ -n "$c" ] && docker rm "$c" >/dev/null 2>&1
