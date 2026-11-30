@@ -1,0 +1,21 @@
+# gha-runners controller image: one static Go binary on distroless.
+FROM docker.io/library/golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+ARG VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X github.com/HeartwinJ/gha-runners/internal/controller.Version=${VERSION}" \
+      -o /out/gha-runners ./cmd/gha-runners
+
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+LABEL org.opencontainers.image.source=https://github.com/HeartwinJ/gha-runners \
+      org.opencontainers.image.licenses=MIT
+COPY --from=build /out/gha-runners /gha-runners
+# Root inside the container: the controller talks to the host's Docker socket.
+USER 0
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=6s --start-period=60s CMD ["/gha-runners", "healthcheck"]
+ENTRYPOINT ["/gha-runners"]

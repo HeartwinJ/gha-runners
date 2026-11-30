@@ -1,0 +1,140 @@
+# gha-runners stack: controller, Actions cache server, registry mirrors, optional Cloudflare tunnel.
+# Host prerequisites first: sudo bash host/setup.sh (Sysbox, gha-runners.slice, QEMU).
+#
+#   docker compose up -d --build                          # build images and start
+#   COMPOSE_PROFILES=tunnel docker compose up -d --build  # also start cloudflared
+#
+# Settings are GHA_RUNNERS_* variables (see gha-runners.env.example), taken from the environment or
+# a .env file next to this file (Komodo: the stack's environment). The GitHub App private key is read
+# from /etc/gha-runners/github-app.pem unless GHA_RUNNERS_GITHUB_APP_PRIVATE_KEY is set.
+name: gha-runners
+
+services:
+  # One-shot: builds the runner image the controller starts runners from, then exits.
+  runner-image:
+    build:
+      context: .
+      dockerfile: runner/Containerfile
+      args:
+        RUNNER_VERSION: ${GHA_RUNNERS_RUNNER_VERSION:-2.338.2}
+    image: ${GHA_RUNNERS_IMAGE:-localhost/gha-runner:dev}
+    entrypoint: ["/bin/true"]
+    restart: "no"
+    network_mode: none
+
+  controller:
+    build:
+      context: .
+      dockerfile: cmd/gha-runners/Containerfile
+    image: localhost/gha-runners-controller:dev
+    restart: unless-stopped
+    depends_on:
+      runner-image: { condition: service_completed_successfully }
+      cache: { condition: service_started }
+      mirror-docker: { condition: service_started }
+      mirror-ghcr: { condition: service_started }
+    environment:
+      GHA_RUNNERS_GITHUB_URL: ${GHA_RUNNERS_GITHUB_URL:-}
+      GHA_RUNNERS_GITHUB_APP_CLIENT_ID: ${GHA_RUNNERS_GITHUB_APP_CLIENT_ID:-}
+      GHA_RUNNERS_GITHUB_APP_ID: ${GHA_RUNNERS_GITHUB_APP_ID:-}
+      GHA_RUNNERS_GITHUB_APP_INSTALLATION_ID: ${GHA_RUNNERS_GITHUB_APP_INSTALLATION_ID:-}
+      GHA_RUNNERS_GITHUB_APP_PRIVATE_KEY: ${GHA_RUNNERS_GITHUB_APP_PRIVATE_KEY:-}
+      GHA_RUNNERS_GITHUB_APP_PRIVATE_KEY_FILE: ${GHA_RUNNERS_GITHUB_APP_PRIVATE_KEY_FILE:-}
+      GHA_RUNNERS_UI_PASSWORD: ${GHA_RUNNERS_UI_PASSWORD:-}
+      GHA_RUNNERS_UI_PASSWORD_FILE: ${GHA_RUNNERS_UI_PASSWORD_FILE:-}
+      GHA_RUNNERS_SCALE_SET_NAME: ${GHA_RUNNERS_SCALE_SET_NAME:-}
+      GHA_RUNNERS_LABELS: ${GHA_RUNNERS_LABELS:-}
+      GHA_RUNNERS_RUNNER_GROUP: ${GHA_RUNNERS_RUNNER_GROUP:-}
+      GHA_RUNNERS_MAX_RUNNERS: ${GHA_RUNNERS_MAX_RUNNERS:-}
+      GHA_RUNNERS_IMAGE: ${GHA_RUNNERS_IMAGE:-localhost/gha-runner:dev}
+      GHA_RUNNERS_RUNNER_CPUS: ${GHA_RUNNERS_RUNNER_CPUS:-}
+      GHA_RUNNERS_RUNNER_MEMORY: ${GHA_RUNNERS_RUNNER_MEMORY:-}
+      GHA_RUNNERS_RUNNER_PIDS: ${GHA_RUNNERS_RUNNER_PIDS:-}
+      GHA_RUNNERS_RUNNER_SHM: ${GHA_RUNNERS_RUNNER_SHM:-}
+      GHA_RUNNERS_RUNNER_CPU_SHARES: ${GHA_RUNNERS_RUNNER_CPU_SHARES:-}
+      GHA_RUNNERS_SELFTEST: ${GHA_RUNNERS_SELFTEST:-}
+      GHA_RUNNERS_LOG_LEVEL: ${GHA_RUNNERS_LOG_LEVEL:-}
+      GHA_RUNNERS_NETWORK: gha-runners
+      # Services in this stack, as runners reach them. Set a variable to an empty value to turn it off.
+      GHA_RUNNERS_MIRROR_DOCKER: ${GHA_RUNNERS_MIRROR_DOCKER-mirror-docker:5000}
+      GHA_RUNNERS_MIRROR_GHCR: ${GHA_RUNNERS_MIRROR_GHCR-mirror-ghcr:5000}
+      GHA_RUNNERS_CACHE_URL: ${GHA_RUNNERS_CACHE_URL-http://cache:3000/}
+    volumes:
+      # The controller creates runner containers on the host's Docker engine (root-equivalent access).
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${GHA_RUNNERS_CONFIG_DIR:-/etc/gha-runners}:/etc/gha-runners:ro
+    ports:
+      # Status page on the host's loopback only; use the tunnel profile to reach it from outside.
+      - 127.0.0.1:${GHA_RUNNERS_UI_PORT:-8480}:8080
+    networks: [gha-runners]
+    mem_limit: 256m
+    logging: &logging
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  # Actions cache server for actions/cache and setup-* caches; artifacts pass through to GitHub.
+  cache:
+    image: ghcr.io/falcondev-oss/github-actions-cache-server:10@sha256:177adabc4586adab0ab65cbb889bd87483bd3c6b4cb5209e4c52990405a865fd
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://cache:3000
+      CACHE_MAX_SIZE_BYTES: ${GHA_RUNNERS_CACHE_MAX_SIZE_BYTES:-10737418240}
+      CACHE_CLEANUP_OLDER_THAN_DAYS: ${GHA_RUNNERS_CACHE_MAX_AGE_DAYS:-30}
+    volumes: [cache-data:/app/.data]
+    networks: [gha-runners]
+    mem_limit: 512m
+    logging: *logging
+
+  # Pull-through mirrors, so each job's fresh Docker engine pulls from local disk after the first time.
+  mirror-docker:
+    image: docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+    restart: unless-stopped
+    environment: &mirror
+      REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
+      REGISTRY_PROXY_TTL: ${GHA_RUNNERS_MIRROR_TTL:-168h}
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      OTEL_TRACES_EXPORTER: none
+    volumes: [mirror-docker-data:/var/lib/registry]
+    networks: [gha-runners]
+    mem_limit: 512m
+    logging: *logging
+
+  mirror-ghcr:
+    image: docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+    restart: unless-stopped
+    environment:
+      <<: *mirror
+      REGISTRY_PROXY_REMOTEURL: https://ghcr.io
+    volumes: [mirror-ghcr-data:/var/lib/registry]
+    networks: [gha-runners]
+    mem_limit: 512m
+    logging: *logging
+
+  # Optional: publish the status page through a Cloudflare Tunnel (COMPOSE_PROFILES=tunnel).
+  # In the tunnel's settings, route your hostname to http://controller:8080, and protect it with
+  # a Cloudflare Access policy.
+  cloudflared:
+    image: docker.io/cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${GHA_RUNNERS_CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on: [controller]
+    networks: [gha-runners]
+    mem_limit: 128m
+    logging: *logging
+
+networks:
+  # Runner containers join this network too. Its subnet must stay outside 172.16.0.0/12 and
+  # 192.168.0.0/16, which Docker uses for networks inside runners.
+  gha-runners:
+    name: gha-runners
+    ipam:
+      config:
+        - subnet: ${GHA_RUNNERS_SUBNET:-10.213.0.0/24}
+
+volumes:
+  cache-data:
+  mirror-docker-data:
+  mirror-ghcr-data:

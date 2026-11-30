@@ -63,6 +63,8 @@ if [ "${1:-}" = "self-test" ]; then
   sudo -n true 2>/dev/null && ok "passwordless sudo" || bad "passwordless sudo"
   docker compose version >/dev/null 2>&1 && ok "$(docker compose version)" || bad "docker compose plugin"
   ffmpeg -hide_banner -version 2>/dev/null | head -1 | grep -q 'version n7' && ok "ffmpeg 7.x" || bad "ffmpeg 7.x"
+  [ "${ImageOS:-}" = ubuntu24 ] && [ -w "${RUNNER_TOOL_CACHE:-/nonexistent}" ] && ok "ImageOS=$ImageOS, tool cache $RUNNER_TOOL_CACHE writable" || bad "hosted-runner environment (ImageOS/RUNNER_TOOL_CACHE)"
+  for t in gh yq jq git-lfs; do command -v "$t" >/dev/null && ok "$t: $("$t" --version 2>&1 | head -1)" || bad "$t missing"; done
 
   # published port reachable (retry PING: docker-proxy accepts before redis listens)
   if timeout 120 docker run --rm -d --name st-redis -p 6379 docker.io/library/redis:7-alpine >/dev/null 2>&1; then

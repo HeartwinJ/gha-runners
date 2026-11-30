@@ -1,0 +1,488 @@
+// Package controller registers a runner scale set with GitHub and starts one single-use runner
+// container per assigned job.
+package controller
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/actions/scaleset"
+	"github.com/actions/scaleset/listener"
+
+	"github.com/HeartwinJ/gha-runners/internal/config"
+	"github.com/HeartwinJ/gha-runners/internal/runners"
+)
+
+// Version is set at build time.
+var Version = "dev"
+
+// Controller owns the scale set, its message session and the runner containers.
+type Controller struct {
+	cfg    *config.Config
+	log    *slog.Logger
+	docker *runners.Docker
+	gh     *scaleset.Client
+
+	mu         sync.Mutex
+	status     Status
+	runners    map[string]*Runner // by runner name
+	jobs       []Job              // most recent first
+	scaleSetID int
+	lastStats  *scaleset.RunnerScaleSetStatistic
+}
+
+// Runner is one runner container started by the controller.
+type Runner struct {
+	Name        string
+	ContainerID string
+	Started     time.Time
+	Job         *Job
+}
+
+// Job is a job handled by one of our runners.
+type Job struct {
+	Repo, Workflow, Name, Runner, Result string
+	Queued, Assigned, Finished           time.Time
+}
+
+// Status is the controller state shown on the status page.
+type Status struct {
+	Phase      string // starting, self-test, running, stopped
+	Problem    string
+	ScaleSet   string
+	ScaleSetID int
+	Labels     []string
+	MaxRunners int
+	Image      string
+	SelfTest   *runners.SelfTestResult
+	Stats      scaleset.RunnerScaleSetStatistic
+	Runners    []Runner
+	Jobs       []Job
+	Since      time.Time
+	Version    string
+}
+
+const keepJobs = 100
+
+// New creates a controller; nothing is contacted until Run.
+func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
+	d, err := runners.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	gh, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+		GitHubConfigURL: cfg.GitHubURL,
+		GitHubAppAuth: scaleset.GitHubAppAuth{
+			ClientID:       cfg.AppClientID,
+			InstallationID: cfg.AppInstallationID,
+			PrivateKey:     cfg.AppPrivateKey,
+		},
+		SystemInfo: scaleset.SystemInfo{System: "gha-runners", Version: Version},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("github client: %w", err)
+	}
+	return &Controller{
+		cfg: cfg, log: log, docker: d, gh: gh,
+		runners: map[string]*Runner{},
+		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
+			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
+	}, nil
+}
+
+// Run prepares the host, registers the scale set and serves jobs until ctx is cancelled.
+// It returns an error only if the controller cannot work at all; the status page keeps showing why.
+func (c *Controller) Run(ctx context.Context) error {
+	if err := c.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		c.setPhase("stopped", err.Error())
+		return err
+	}
+	return nil
+}
+
+func (c *Controller) run(ctx context.Context) error {
+	if err := c.docker.Preflight(ctx); err != nil {
+		return err
+	}
+	if err := c.docker.CleanupSelfTests(ctx); err != nil {
+		return fmt.Errorf("remove old self-test containers: %w", err)
+	}
+	if err := c.removeOrphans(ctx); err != nil {
+		return err
+	}
+
+	if c.cfg.SelfTest {
+		c.setPhase("self-test", "")
+		c.log.Info("running runner image self-test", "image", c.cfg.Image)
+		res, err := c.docker.SelfTest(ctx)
+		c.mu.Lock()
+		c.status.SelfTest = &res
+		c.mu.Unlock()
+		if err != nil {
+			return fmt.Errorf("runner image self-test: %w", err)
+		}
+		if res.Failures != 0 {
+			return fmt.Errorf("runner image self-test: %d failure(s); no runners will start (see the status page)", res.Failures)
+		}
+		c.log.Info("self-test passed", "duration", res.Duration.Round(time.Second))
+	}
+
+	ss, err := c.ensureScaleSet(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.scaleSetID = ss.ID
+	c.status.ScaleSetID = ss.ID
+	c.mu.Unlock()
+	c.gh.SetSystemInfo(scaleset.SystemInfo{System: "gha-runners", Version: Version, ScaleSetID: ss.ID})
+	c.setPhase("running", "")
+
+	go c.reapLoop(ctx)
+	return c.listen(ctx, ss.ID)
+}
+
+// ensureScaleSet reuses the scale set if it exists with the configured labels. Labels can't be
+// changed on an existing scale set (actions/scaleset#140), so a label change recreates it. The
+// controller has no runners at this point, and queued jobs wait for the new scale set.
+func (c *Controller) ensureScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
+	groupID := 1
+	if !strings.EqualFold(c.cfg.RunnerGroup, scaleset.DefaultRunnerGroup) {
+		g, err := c.gh.GetRunnerGroupByName(ctx, c.cfg.RunnerGroup)
+		if err != nil {
+			return nil, fmt.Errorf("runner group %q: %w", c.cfg.RunnerGroup, err)
+		}
+		groupID = g.ID
+	}
+	want := make([]scaleset.Label, 0, len(c.cfg.Labels))
+	for _, l := range c.cfg.Labels {
+		want = append(want, scaleset.Label{Name: l})
+	}
+	existing, err := c.gh.GetRunnerScaleSet(ctx, groupID, c.cfg.ScaleSetName)
+	if err != nil {
+		return nil, fmt.Errorf("look up scale set %q (check the GitHub App settings and %sGITHUB_URL): %w", c.cfg.ScaleSetName, "GHA_RUNNERS_", err)
+	}
+	if existing != nil {
+		if sameLabels(existing.Labels, want) {
+			c.log.Info("using existing scale set", "name", existing.Name, "id", existing.ID)
+			return existing, nil
+		}
+		c.log.Warn("scale set labels changed; recreating it", "name", existing.Name, "had", labelNames(existing.Labels), "want", c.cfg.Labels)
+		if err := c.gh.DeleteRunnerScaleSet(ctx, existing.ID); err != nil {
+			return nil, fmt.Errorf("delete scale set to change its labels: %w", err)
+		}
+	}
+	created, err := c.gh.CreateRunnerScaleSet(ctx, &scaleset.RunnerScaleSet{
+		Name: c.cfg.ScaleSetName, RunnerGroupID: groupID, Labels: want,
+		RunnerSetting: scaleset.RunnerSetting{DisableUpdate: true},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create scale set %q: %w", c.cfg.ScaleSetName, err)
+	}
+	c.log.Info("created scale set", "name", created.Name, "id", created.ID, "labels", c.cfg.Labels)
+	return created, nil
+}
+
+// listen keeps a message session open and hands messages to Scale, reconnecting with backoff.
+func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
+	owner, _ := os.Hostname()
+	backoff := 5 * time.Second
+	for {
+		err := func() error {
+			sess, err := c.gh.MessageSessionClient(ctx, scaleSetID, owner)
+			if err != nil {
+				return fmt.Errorf("open message session: %w", err)
+			}
+			defer func() { _ = sess.Close(context.WithoutCancel(ctx)) }()
+			l, err := listener.New(sess, listener.Config{ScaleSetID: scaleSetID, MaxRunners: c.cfg.MaxRunners, Logger: c.log.WithGroup("listener")})
+			if err != nil {
+				return err
+			}
+			c.setPhase("running", "")
+			backoff = 5 * time.Second
+			return l.Run(ctx, &scaler{c: c, sess: sess})
+		}()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.log.Error("listener stopped; reconnecting", "error", err, "in", backoff)
+		c.setPhase("running", "reconnecting to GitHub: "+err.Error())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 2*time.Minute)
+	}
+}
+
+type scaler struct {
+	c    *Controller
+	sess *scaleset.MessageSessionClient
+}
+
+// Scale is called by the listener once per poll; see listener.Scaler. It must be idempotent.
+func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage) error {
+	c := s.c
+	if msg != nil {
+		if len(msg.JobAvailableMessages) > 0 {
+			ids := make([]int64, 0, len(msg.JobAvailableMessages))
+			for _, j := range msg.JobAvailableMessages {
+				ids = append(ids, j.RunnerRequestID)
+			}
+			if _, err := s.sess.AcquireJobs(ctx, ids); err != nil {
+				return fmt.Errorf("acquire jobs: %w", err)
+			}
+		}
+		for _, j := range msg.JobStartedMessages {
+			c.jobStarted(j)
+		}
+		for _, j := range msg.JobCompletedMessages {
+			c.jobCompleted(ctx, j)
+		}
+		if msg.Statistics != nil {
+			c.mu.Lock()
+			c.lastStats = msg.Statistics
+			c.status.Stats = *msg.Statistics
+			c.mu.Unlock()
+		}
+	}
+	return c.reconcile(ctx)
+}
+
+// reconcile starts runners until there is one per assigned job (up to MaxRunners).
+func (c *Controller) reconcile(ctx context.Context) error {
+	c.mu.Lock()
+	want, have := 0, len(c.runners)
+	if c.lastStats != nil {
+		want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
+	}
+	ssID := c.scaleSetID
+	c.mu.Unlock()
+	for ; have < want; have++ {
+		name := c.cfg.ScaleSetName + "-" + randomHex(4)
+		jit, err := c.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, ssID)
+		if err != nil {
+			return fmt.Errorf("generate JIT config: %w", err)
+		}
+		id, err := c.docker.StartRunner(ctx, name, jit.EncodedJITConfig)
+		if err != nil {
+			c.removeRegistration(context.WithoutCancel(ctx), name)
+			return err
+		}
+		c.mu.Lock()
+		c.runners[name] = &Runner{Name: name, ContainerID: id, Started: time.Now()}
+		c.mu.Unlock()
+		c.log.Info("runner started", "runner", name, "container", id[:12], "running", have+1, "want", want)
+	}
+	return nil
+}
+
+func (c *Controller) jobStarted(j *scaleset.JobStarted) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	job := &Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
+		Runner: j.RunnerName, Queued: j.QueueTime, Assigned: j.RunnerAssignTime}
+	if r, ok := c.runners[j.RunnerName]; ok {
+		r.Job = job
+	}
+	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", nonNeg(job.Assigned.Sub(job.Queued)).Round(time.Second))
+}
+
+func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted) {
+	job := Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
+		Runner: j.RunnerName, Result: j.Result, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, Finished: j.FinishTime}
+	c.mu.Lock()
+	r, ok := c.runners[j.RunnerName]
+	if ok {
+		delete(c.runners, j.RunnerName)
+	}
+	c.jobs = append([]Job{job}, c.jobs...)
+	if len(c.jobs) > keepJobs {
+		c.jobs = c.jobs[:keepJobs]
+	}
+	c.mu.Unlock()
+	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
+		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
+	if ok {
+		if err := c.docker.Remove(ctx, r.ContainerID); err != nil {
+			c.log.Error("remove runner container", "runner", r.Name, "error", err)
+		}
+	}
+}
+
+// reapLoop removes runner containers that exited or never got a job, and their registrations.
+func (c *Controller) reapLoop(ctx context.Context) {
+	t := time.NewTicker(c.cfg.ReapEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := c.reap(ctx); err != nil && ctx.Err() == nil {
+			c.log.Error("reap", "error", err)
+		}
+	}
+}
+
+const idleRunnerTimeout = 15 * time.Minute
+
+func (c *Controller) reap(ctx context.Context) error {
+	list, err := c.docker.List(ctx)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, ct := range list {
+		seen[ct.RunnerName] = true
+		c.mu.Lock()
+		r, known := c.runners[ct.RunnerName]
+		want := 0
+		if c.lastStats != nil {
+			want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
+		}
+		surplus := len(c.runners) > want
+		c.mu.Unlock()
+		var reason string
+		switch {
+		case !known:
+			reason = "not tracked by this controller"
+		case ct.State == "exited" || ct.State == "dead":
+			reason = "container " + ct.State
+		case r.Job == nil && surplus && time.Since(r.Started) > idleRunnerTimeout:
+			reason = "idle without a job"
+		default:
+			continue
+		}
+		c.log.Info("removing runner", "runner", ct.RunnerName, "reason", reason)
+		if err := c.docker.Remove(ctx, ct.ID); err != nil {
+			c.log.Error("remove runner container", "runner", ct.RunnerName, "error", err)
+			continue
+		}
+		// A runner that finished a job unregisters itself; anything else may still be registered.
+		if !known || r.Job == nil {
+			c.removeRegistration(ctx, ct.RunnerName)
+		}
+		c.mu.Lock()
+		delete(c.runners, ct.RunnerName)
+		c.mu.Unlock()
+	}
+	// Tracked runners whose container disappeared (removed by hand, Docker restart, ...).
+	c.mu.Lock()
+	for name, r := range c.runners {
+		if !seen[name] && time.Since(r.Started) > time.Minute {
+			c.log.Warn("runner container is gone", "runner", name)
+			delete(c.runners, name)
+		}
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// removeOrphans cleans up runner containers and registrations from an earlier controller run.
+func (c *Controller) removeOrphans(ctx context.Context) error {
+	list, err := c.docker.List(ctx)
+	if err != nil {
+		return fmt.Errorf("list runner containers: %w", err)
+	}
+	for _, ct := range list {
+		c.log.Info("removing runner left from an earlier run", "runner", ct.RunnerName, "state", ct.State)
+		if err := c.docker.Remove(ctx, ct.ID); err != nil {
+			return fmt.Errorf("remove runner container %s: %w", ct.RunnerName, err)
+		}
+		c.removeRegistration(ctx, ct.RunnerName)
+	}
+	return nil
+}
+
+func (c *Controller) removeRegistration(ctx context.Context, name string) {
+	if name == "" {
+		return
+	}
+	ref, err := c.gh.GetRunnerByName(ctx, name)
+	if err != nil {
+		c.log.Warn("look up runner registration", "runner", name, "error", err)
+		return
+	}
+	if ref == nil {
+		return
+	}
+	if err := c.gh.RemoveRunner(ctx, int64(ref.ID)); err != nil {
+		c.log.Warn("remove runner registration", "runner", name, "error", err)
+		return
+	}
+	c.log.Info("removed runner registration", "runner", name)
+}
+
+// Snapshot returns a copy of the current state for the status page.
+func (c *Controller) Snapshot() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.status
+	s.Runners = make([]Runner, 0, len(c.runners))
+	for _, r := range c.runners {
+		cp := *r
+		if r.Job != nil {
+			j := *r.Job
+			cp.Job = &j
+		}
+		s.Runners = append(s.Runners, cp)
+	}
+	slices.SortFunc(s.Runners, func(a, b Runner) int { return a.Started.Compare(b.Started) })
+	s.Jobs = slices.Clone(c.jobs)
+	return s
+}
+
+func (c *Controller) setPhase(phase, problem string) {
+	c.mu.Lock()
+	c.status.Phase, c.status.Problem = phase, problem
+	c.mu.Unlock()
+}
+
+func sameLabels(have, want []scaleset.Label) bool {
+	norm := func(ls []scaleset.Label) []string {
+		out := make([]string, 0, len(ls))
+		for _, l := range ls {
+			out = append(out, strings.ToLower(l.Name))
+		}
+		slices.Sort(out)
+		return out
+	}
+	return slices.Equal(norm(have), norm(want))
+}
+
+func labelNames(ls []scaleset.Label) []string {
+	out := make([]string, 0, len(ls))
+	for _, l := range ls {
+		out = append(out, l.Name)
+	}
+	return out
+}
+
+// workflowName turns "owner/repo/.github/workflows/ci.yml@refs/heads/main" into "ci.yml".
+func workflowName(ref string) string {
+	ref, _, _ = strings.Cut(ref, "@")
+	if i := strings.LastIndex(ref, "/"); i >= 0 {
+		return ref[i+1:]
+	}
+	return ref
+}
+
+func nonNeg(d time.Duration) time.Duration { return max(d, 0) }
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
