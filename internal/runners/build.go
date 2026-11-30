@@ -80,14 +80,13 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 	}
 	ctxDir := "/state/" + sub
 	created, err := d.api.ContainerCreate(ctx, &container.Config{
-		Image: d.cfg.BuilderImage,
-		Cmd: []string{"docker", "build", "--progress=plain", "--platform", "linux/arm64",
-			"--build-arg", "RUNNER_VERSION=" + runnerVersion,
-			"-f", ctxDir + "/runner/Containerfile", "-t", tag, ctxDir},
+		Image:  d.cfg.BuilderImage,
+		Cmd:    []string{"sh", "-c", builderScript, "builder", runnerVersion, ctxDir, tag},
+		Env:    []string{"DOCKER_CONFIG=/state/docker-config"},
 		Labels: map[string]string{LabelManaged: "true", LabelRole: "builder"},
 	}, &container.HostConfig{
 		Binds:  []string{"/var/run/docker.sock:/var/run/docker.sock"},
-		Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: d.cfg.StateVolume, Target: "/state", ReadOnly: true}},
+		Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: d.cfg.StateVolume, Target: "/state"}},
 	}, nil, nil, "")
 	if err != nil {
 		return "", fmt.Errorf("create builder container: %w", err)
@@ -110,6 +109,18 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 	}
 	return out, nil
 }
+
+// builderScript builds in a dedicated BuildKit builder ("gha-runners", docker-container driver), so
+// its build cache is separate from the host's default builder and can be capped without touching
+// other projects' cache. The builder's config lives in the state volume (DOCKER_CONFIG); its
+// BuildKit container is stopped after each build. Args: runner version, context dir, tag.
+const builderScript = `set -e
+docker buildx inspect gha-runners >/dev/null 2>&1 || docker buildx create --name gha-runners --driver docker-container >/dev/null
+docker buildx build --builder gha-runners --load --progress=plain --platform linux/arm64 \
+  --build-arg RUNNER_VERSION="$1" -f "$2/runner/Containerfile" -t "$3" "$2"
+docker buildx prune --builder gha-runners --force --max-used-space 4gb >/dev/null 2>&1 \
+  || docker buildx prune --builder gha-runners --force --keep-storage 4gb >/dev/null 2>&1 || true
+docker buildx stop gha-runners >/dev/null 2>&1 || true`
 
 // RemoveImage removes an image tag; errors (e.g. still in use) are returned for logging only.
 func (d *Docker) RemoveImage(ctx context.Context, ref string) error {
