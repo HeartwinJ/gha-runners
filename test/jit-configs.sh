@@ -4,7 +4,8 @@
 # repository admin (no token ever goes to the runner host; each config registers one single-use runner).
 #
 #   test/jit-configs.sh <owner/repo> <count> [extra-label ...]  > jit.txt     # create
-#   test/jit-configs.sh <owner/repo> --cleanup                              # delete leftover offline runners
+#   test/jit-configs.sh <owner/repo> --cleanup                              # delete ALL offline gha-runners-* runners
+#     (including generated configs not yet used: run it only when none are waiting to be used)
 #
 # Runners are named gha-runners-<time>-<n> with labels self-hosted, linux, ARM64 plus the extra labels.
 # Workflows target them with e.g. `runs-on: [self-hosted, <extra-label>]`.
