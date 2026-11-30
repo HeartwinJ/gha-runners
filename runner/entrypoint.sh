@@ -65,6 +65,10 @@ if [ "${1:-}" = "self-test" ]; then
   docker compose version >/dev/null 2>&1 && ok "$(docker compose version)" || bad "docker compose plugin"
   ffmpeg -hide_banner -version 2>/dev/null | head -1 | grep -q 'version n7' && ok "ffmpeg 7.x" || bad "ffmpeg 7.x"
   [ "${ImageOS:-}" = ubuntu24 ] && [ -w "${RUNNER_TOOL_CACHE:-/nonexistent}" ] && ok "ImageOS=$ImageOS, tool cache $RUNNER_TOOL_CACHE writable" || bad "hosted-runner environment (ImageOS/RUNNER_TOOL_CACHE)"
+  for t in node go Python Java_Temurin-Hotspot_jdk; do
+    v=$(cd "${RUNNER_TOOL_CACHE:-/nonexistent}/$t" 2>/dev/null && for d in */; do [ -e "$d"arm64.complete ] || [ -e "$d"aarch64.complete ] && printf '%s ' "${d%/}"; done)
+    [ -n "$v" ] && ok "tool cache $t: $v" || bad "tool cache $t missing"
+  done
   for t in gh yq jq git-lfs; do command -v "$t" >/dev/null && ok "$t: $("$t" --version 2>&1 | head -1)" || bad "$t missing"; done
 
   # published port reachable (retry PING: docker-proxy accepts before redis listens)

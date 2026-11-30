@@ -24,7 +24,8 @@ and IO priority than the host's other services.
 - **Runner image** (`runner/`): the official `ghcr.io/actions/actions-runner` image plus Docker Engine,
   Docker Compose, build tools, `gh`, `jq`, `yq`, `git-lfs`, ffmpeg, a QEMU x86_64 emulator and x86_64
   runtime libraries. It sets the same environment as GitHub's `ubuntu-24.04` images (`ImageOS`,
-  `RUNNER_TOOL_CACHE`, …).
+  `RUNNER_TOOL_CACHE`, …), and its tool cache is pre-filled with Node 24, Go 1.26, Python 3.13 and
+  Temurin 21, so `setup-node`, `setup-go`, `setup-python` and `setup-java` don't download them.
 - **Isolation:** runner containers use the `sysbox-runc` runtime: user namespaces (container root maps
   to an unprivileged host uid), a private `/proc` and `/sys`, and Docker-in-Docker without
   `--privileged`.
@@ -139,8 +140,6 @@ container's environment (from the stack's `.env` or your deployment tool), then
   emulation at all. Prefer arm64 builds or cross-compilation where you can.
 - A scale set's labels can't be changed in place; changing `GHA_RUNNERS_LABELS` recreates the scale
   set on the next controller start.
-- The tool cache is not pre-filled yet: `setup-node`, `setup-python`, … download their tool in every
-  job.
 
 ## Security notes
 

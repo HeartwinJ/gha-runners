@@ -102,6 +102,47 @@ VOLUME /var/lib/docker
 ARG IMAGE_VERSION=dev
 RUN mkdir -p /opt/hostedtoolcache /opt/actionarchivecache \
  && chown runner:runner /opt/hostedtoolcache /opt/actionarchivecache
+
+# Pre-filled tool cache, laid out the way the setup-* actions look for it (<tool>/<version>/<arch>
+# plus an <arch>.complete marker), so setup-node/go/python/java hit it instead of downloading.
+# Every archive is pinned by its official sha256.
+ARG NODE_VERSION=24.22.3
+ARG NODE_SHA256_arm64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
+ARG GO_VERSION=1.26.11
+ARG GO_SHA256_arm64=6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e
+ARG PYTHON_VERSION=3.13.18
+ARG PYTHON_RELEASE=3.13.18-40336726450
+ARG PYTHON_SHA256_arm64=8336b5b058474b8967155a24a5dd164cd6fa14866c009cce599f751e878dfc71
+ARG TEMURIN_RELEASE=jdk-21.0.13.1+2
+ARG TEMURIN_FILE=OpenJDK21U-jdk_aarch64_linux_hotspot_21.0.13.1_2.tar.gz
+# Adoptium's semver for that release; setup-java names the folder after it with + replaced by -.
+ARG TEMURIN_SEMVER=21.0.13+100000002.0.LTS
+ARG TEMURIN_SHA256_arm64=8c72816a6b308842d5ed1f13e5826b69c567da4784f7238d7e800efa71fe54b1
+RUN set -e; case "$TARGETARCH" in \
+      arm64) ;; *) echo "no tool cache pins for TARGETARCH=$TARGETARCH" >&2; exit 1 ;; esac; \
+    tc=/opt/hostedtoolcache; cd /tmp; \
+    curl -fsSLO https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz; \
+    echo "${NODE_SHA256_arm64}  node-v${NODE_VERSION}-linux-arm64.tar.xz" | sha256sum -c -; \
+    mkdir -p $tc/node/${NODE_VERSION}/arm64; \
+    tar -xJf node-v${NODE_VERSION}-linux-arm64.tar.xz -C $tc/node/${NODE_VERSION}/arm64 --strip-components=1; \
+    touch $tc/node/${NODE_VERSION}/arm64.complete; \
+    curl -fsSLO https://go.dev/dl/go${GO_VERSION}.linux-arm64.tar.gz; \
+    echo "${GO_SHA256_arm64}  go${GO_VERSION}.linux-arm64.tar.gz" | sha256sum -c -; \
+    mkdir -p $tc/go/${GO_VERSION}/arm64; \
+    tar -xzf go${GO_VERSION}.linux-arm64.tar.gz -C $tc/go/${GO_VERSION}/arm64 --strip-components=1; \
+    touch $tc/go/${GO_VERSION}/arm64.complete; \
+    curl -fsSLO https://github.com/actions/python-versions/releases/download/${PYTHON_RELEASE}/python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz; \
+    echo "${PYTHON_SHA256_arm64}  python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz" | sha256sum -c -; \
+    mkdir py && tar -xzf python-${PYTHON_VERSION}-linux-24.04-arm64.tar.gz -C py; \
+    (cd py && AGENT_TOOLSDIRECTORY=$tc RUNNER_TOOL_CACHE=$tc bash ./setup.sh); \
+    test -f $tc/Python/${PYTHON_VERSION}/arm64.complete; \
+    curl -fsSLO "https://github.com/adoptium/temurin21-binaries/releases/download/$(echo ${TEMURIN_RELEASE} | sed 's/+/%2B/')/${TEMURIN_FILE}"; \
+    echo "${TEMURIN_SHA256_arm64}  ${TEMURIN_FILE}" | sha256sum -c -; \
+    jdk=$tc/Java_Temurin-Hotspot_jdk/$(echo ${TEMURIN_SEMVER} | sed 's/+/-/'); \
+    mkdir -p $jdk/aarch64 && tar -xzf ${TEMURIN_FILE} -C $jdk/aarch64 --strip-components=1 && touch $jdk/aarch64.complete; \
+    rm -rf /tmp/*; chown -R runner:runner $tc; \
+    $tc/node/${NODE_VERSION}/arm64/bin/node --version; $tc/go/${GO_VERSION}/arm64/bin/go version; \
+    $tc/Python/${PYTHON_VERSION}/arm64/bin/python3 --version; $jdk/aarch64/bin/java -version
 ENV ImageOS=ubuntu24 \
     ImageVersion=${IMAGE_VERSION} \
     RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
