@@ -17,6 +17,12 @@ LABEL io.gha-runners.managed=true \
       org.opencontainers.image.licenses=MIT
 
 USER root
+# Never hang on a stalled mirror or download: apt and curl give up and retry instead (the apt
+# settings also apply to apt in jobs, e.g. playwright install --with-deps).
+ARG DEBIAN_FRONTEND=noninteractive
+RUN printf '%s\n' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' 'Acquire::Retries "5";' \
+      > /etc/apt/apt.conf.d/80-gha-runners-network \
+ && printf '%s\n' 'connect-timeout = 20' 'max-time = 900' 'retry = 5' 'retry-all-errors' > /root/.curlrc
 # iptables/nftables: inner dockerd networking. Rest: GitHub-hosted runner basics the base image lacks
 # (libatomic1: pnpm's standalone binary fails without it).
 RUN apt-get update \
