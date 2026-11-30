@@ -34,16 +34,21 @@ type Controller struct {
 	gh     *scaleset.Client
 	rest   *github.Client // stuck-job check
 
-	mu         sync.Mutex
-	status     Status
-	runners    map[string]*Runner // by runner name
-	jobs       []Job              // most recent first
-	scaleSetID int
-	lastStats  *scaleset.RunnerScaleSetStatistic
-	safe       Safeguards
-	image      string // runner image new runners start from
-	update     UpdateStatus
-	rebuildNow chan struct{}
+	mu            sync.Mutex
+	status        Status
+	runners       map[string]*Runner // by runner name
+	jobs          []Job              // most recent first
+	scaleSetID    int
+	lastStats     *scaleset.RunnerScaleSetStatistic
+	safe          Safeguards
+	image         string // runner image new runners start from
+	update        UpdateStatus
+	rebuildNow    chan struct{}
+	settings      Settings
+	listener      *listener.Listener
+	historyWrites int
+	software      string // cached SOFTWARE.md of softwareFor
+	softwareFor   string
 }
 
 // Runner is one runner container started by the controller.
@@ -59,6 +64,7 @@ type Runner struct {
 // Job is a job handled by one of our runners.
 type Job struct {
 	Repo, Workflow, Name, Runner, Result string
+	URL                                  string // the workflow run on GitHub
 	Queued, Assigned, Finished           time.Time
 }
 
@@ -69,7 +75,8 @@ type Status struct {
 	ScaleSet   string
 	ScaleSetID int
 	Labels     []string
-	MaxRunners int
+	MaxRunners int // current limit (0 while paused)
+	Paused     bool
 	Image      string
 	SelfTest   *runners.SelfTestResult
 	Stats      scaleset.RunnerScaleSetStatistic
@@ -80,8 +87,6 @@ type Status struct {
 	Since      time.Time
 	Version    string
 }
-
-const keepJobs = 100
 
 // New creates a controller; nothing is contacted until Run.
 func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
@@ -125,6 +130,11 @@ func (c *Controller) Run(ctx context.Context) error {
 }
 
 func (c *Controller) run(ctx context.Context) error {
+	c.loadSettings()
+	c.loadHistory()
+	c.mu.Lock()
+	c.status.MaxRunners, c.status.Paused = c.maxRunnersLocked(), c.settings.Paused
+	c.mu.Unlock()
 	c.loadActiveImage(ctx)
 	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
 		return err
@@ -227,10 +237,15 @@ func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 				return fmt.Errorf("open message session: %w", err)
 			}
 			defer func() { _ = sess.Close(context.WithoutCancel(ctx)) }()
-			l, err := listener.New(sess, listener.Config{ScaleSetID: scaleSetID, MaxRunners: c.cfg.MaxRunners, Logger: c.log.WithGroup("listener")})
+			c.mu.Lock()
+			maxRunners := c.maxRunnersLocked()
+			c.mu.Unlock()
+			l, err := listener.New(sess, listener.Config{ScaleSetID: scaleSetID, MaxRunners: maxRunners, Logger: c.log.WithGroup("listener")})
 			if err != nil {
 				return err
 			}
+			c.setListener(l)
+			defer c.setListener(nil)
 			c.setPhase("running", "")
 			backoff = 5 * time.Second
 			return l.Run(ctx, &scaler{c: c, sess: sess})
@@ -288,7 +303,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	c.mu.Lock()
 	want, have := 0, c.activeRunnersLocked()
 	if c.lastStats != nil {
-		want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
+		want = min(c.maxRunnersLocked(), c.lastStats.TotalAssignedJobs)
 	}
 	ssID := c.scaleSetID
 	c.mu.Unlock()
@@ -326,7 +341,7 @@ func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	job := &Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Queued: j.QueueTime, Assigned: j.RunnerAssignTime}
+		Runner: j.RunnerName, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
 	if r, ok := c.runners[j.RunnerName]; ok {
 		r.Job = job
 	}
@@ -335,17 +350,15 @@ func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 
 func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted) {
 	job := Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Result: j.Result, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, Finished: j.FinishTime}
+		Runner: j.RunnerName, Result: j.Result, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, Finished: j.FinishTime,
+		URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
+	c.recordJob(job)
 	c.mu.Lock()
 	r, ok := c.runners[j.RunnerName]
 	var containerID string
 	if ok {
 		containerID = r.ContainerID
 		r.Finishing = time.Now()
-	}
-	c.jobs = append([]Job{job}, c.jobs...)
-	if len(c.jobs) > keepJobs {
-		c.jobs = c.jobs[:keepJobs]
 	}
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
@@ -426,7 +439,7 @@ func (c *Controller) reap(ctx context.Context) error {
 		}
 		want := 0
 		if c.lastStats != nil {
-			want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
+			want = min(c.maxRunnersLocked(), c.lastStats.TotalAssignedJobs)
 		}
 		surplus := c.activeRunnersLocked() > want
 		c.mu.Unlock()

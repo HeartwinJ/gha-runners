@@ -153,6 +153,27 @@ ENV ImageOS=ubuntu24 \
     ACCEPT_EULA=Y \
     XDG_CONFIG_HOME=/home/runner/.config
 
+# Software list shown in the web UI (and a handy reference in the image itself).
+RUN set -e; f=/usr/share/gha-runners/SOFTWARE.md; mkdir -p "$(dirname $f)"; tc=/opt/hostedtoolcache; \
+    v() { "$@" 2>&1 | head -1 | tr -d '\r'; }; \
+    { echo "# Runner image software"; echo; \
+      echo "| Tool | Version |"; echo "|---|---|"; \
+      echo "| OS | $(. /etc/os-release; echo $PRETTY_NAME) ($(dpkg --print-architecture)) |"; \
+      echo "| actions/runner | ${RUNNER_VERSION} |"; \
+      echo "| Docker Engine | $(v dockerd --version) |"; \
+      echo "| Docker Compose | $(v docker compose version) |"; \
+      echo "| Docker Buildx | $(v docker buildx version) |"; \
+      echo "| git | $(v git --version) |"; echo "| git-lfs | $(v git-lfs --version) |"; \
+      echo "| gh | $(v gh --version) |"; echo "| jq | $(v jq --version) |"; echo "| yq | $(v yq --version) |"; \
+      echo "| gcc | $(v gcc --version) |"; echo "| make | $(v make --version) |"; \
+      echo "| python3 (system) | $(v python3 --version) |"; \
+      echo "| ffmpeg | $(v ffmpeg -hide_banner -version) |"; \
+      echo "| QEMU x86_64 (binfmt) | $(v /usr/libexec/gha-runners/qemu-x86_64 --version) |"; \
+      echo "| x86_64 libraries | libc6 $(dpkg-query -W -f='${Version}' libc6:amd64) |"; \
+      for t in node go Python Java_Temurin-Hotspot_jdk; do \
+        for d in $tc/$t/*/; do [ -d "$d" ] && echo "| tool cache: $t | $(basename $d) |"; done; done; \
+    } > $f; cat $f
+
 USER runner
 ENV DOCKER_HOST=unix:///var/run/docker.sock \
     TESTCONTAINERS_RYUK_DISABLED=true

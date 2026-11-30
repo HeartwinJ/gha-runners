@@ -1,134 +1,368 @@
-// Package web serves the status page (password-protected) and an unauthenticated health check.
+// Package web serves the web UI (login, dashboard with controls, job history, runner logs, image
+// software list), a small JSON API, and an unauthenticated health check.
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"html/template"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/HeartwinJ/gha-runners/internal/controller"
 )
 
-// Handler returns the HTTP handler for the status page.
+const (
+	cookieName = "gha_runners_session"
+	sessionTTL = 12 * time.Hour
+	// Failed logins allowed per client per window before it is told to wait.
+	maxFailures   = 5
+	failureWindow = time.Minute
+)
+
+type server struct {
+	c        *controller.Controller
+	log      *slog.Logger
+	password [32]byte // sha256 of the password; compared in constant time
+	key      []byte   // signs session cookies; random per start (a restart logs everyone out)
+
+	mu       sync.Mutex
+	failures map[string][]time.Time
+}
+
+// Handler returns the HTTP handler.
 //
-//	/healthz      200 while the controller runs and the self-test passed, 503 otherwise (no auth)
-//	/             status page (HTTP basic auth, any user name, password GHA_RUNNERS_UI_PASSWORD)
-//	/api/status   the same data as JSON (same auth)
+//	/healthz        200 while the controller works (no auth; for the container health check)
+//	/login          sign in with the instance password (session cookie)
+//	/, /history, /software, /runners/{name}/logs   pages (session)
+//	/control/...    POST forms: pause, resume, max runners, rebuild (session + same-origin check)
+//	/api/status     JSON (session, or HTTP basic auth with the password)
+//	/api/rebuild    POST (basic auth + X-GHA-Runners header, or session)
 func Handler(c *controller.Controller, password string, log *slog.Logger) http.Handler {
-	want := sha256.Sum256([]byte(password))
-	auth := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			_, pw, ok := r.BasicAuth()
-			got := sha256.Sum256([]byte(pw))
-			if !ok || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-				time.Sleep(500 * time.Millisecond) // slow down guessing
-				w.Header().Set("WWW-Authenticate", `Basic realm="gha-runners", charset="UTF-8"`)
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	s := &server{c: c, log: log, password: sha256.Sum256([]byte(password)), key: key, failures: map[string][]time.Time{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /login", s.loginPage)
+	mux.HandleFunc("POST /login", s.login)
+	mux.HandleFunc("POST /logout", s.page(s.logout))
+	mux.HandleFunc("GET /{$}", s.page(s.dashboard))
+	mux.HandleFunc("GET /history", s.page(s.history))
+	mux.HandleFunc("GET /software", s.page(s.softwarePage))
+	mux.HandleFunc("GET /runners/{name}/logs", s.page(s.runnerLogs))
+	mux.HandleFunc("POST /control/{action}", s.page(s.control))
+	mux.HandleFunc("GET /api/status", s.api(s.apiStatus))
+	mux.HandleFunc("POST /api/rebuild", s.api(s.apiRebuild))
+	return securityHeaders(mux)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- authentication
+
+func (s *server) passwordOK(pw string) bool {
+	got := sha256.Sum256([]byte(pw))
+	return subtle.ConstantTimeCompare(got[:], s.password[:]) == 1
+}
+
+func (s *server) sign(exp int64) string {
+	m := hmac.New(sha256.New, s.key)
+	m.Write([]byte(strconv.FormatInt(exp, 10)))
+	return strconv.FormatInt(exp, 10) + "." + hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *server) sessionOK(r *http.Request) bool {
+	ck, err := r.Cookie(cookieName)
+	if err != nil {
+		return false
+	}
+	expStr, _, ok := strings.Cut(ck.Value, ".")
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if !ok || err != nil || time.Now().Unix() > exp {
+		return false
+	}
+	return hmac.Equal([]byte(ck.Value), []byte(s.sign(exp)))
+}
+
+func secure(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// clientIP identifies a client for login rate limiting (Cloudflare's header when behind the tunnel).
+func clientIP(r *http.Request) string {
+	if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
+		return ip
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// tooManyFailures reports whether the client must wait; record adds a failure first.
+func (s *server) tooManyFailures(ip string, record bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	var recent []time.Time
+	for _, t := range s.failures[ip] {
+		if now.Sub(t) < failureWindow {
+			recent = append(recent, t)
+		}
+	}
+	if record {
+		recent = append(recent, now)
+	}
+	if len(recent) == 0 {
+		delete(s.failures, ip)
+	} else {
+		s.failures[ip] = recent
+	}
+	return len(recent) >= maxFailures
+}
+
+// sameOrigin rejects cross-site form posts (in addition to the SameSite=Strict cookie).
+func sameOrigin(r *http.Request) bool {
+	src := r.Header.Get("Origin")
+	if src == "" {
+		src = r.Header.Get("Referer")
+	}
+	if src == "" {
+		return false
+	}
+	u, err := url.Parse(src)
+	return err == nil && u.Host == r.Host
+}
+
+// page wraps browser pages: session required (else redirect to /login); POSTs must be same-origin.
+func (s *server) page(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.sessionOK(r) {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		if r.Method == http.MethodPost && !sameOrigin(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// api wraps the JSON API: a session, or HTTP basic auth (any user name, the instance password).
+// Basic-auth POSTs must carry X-GHA-Runners, which browsers can't add cross-site without a CORS
+// preflight that this server never approves.
+func (s *server) api(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.sessionOK(r) {
+			if r.Method == http.MethodPost && !sameOrigin(r) {
+				http.Error(w, "cross-site request refused", http.StatusForbidden)
 				return
 			}
 			next(w, r)
-		}
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		s := c.Snapshot()
-		if s.Phase == "stopped" {
-			http.Error(w, s.Phase+": "+s.Problem, http.StatusServiceUnavailable)
 			return
 		}
-		_, _ = w.Write([]byte(s.Phase + "\n"))
-	})
-	mux.HandleFunc("GET /api/status", auth(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(c.Snapshot())
-	}))
-	// POST /api/rebuild: rebuild + self-test the runner image now. Requires the X-GHA-Runners header:
-	// browsers can't add it cross-site without a CORS preflight (which this server never approves),
-	// so a malicious page can't trigger it through a browser's saved basic-auth login.
-	mux.HandleFunc("POST /api/rebuild", auth(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-GHA-Runners") == "" {
+		ip := clientIP(r)
+		_, pw, ok := r.BasicAuth()
+		if !ok || s.tooManyFailures(ip, false) || !s.passwordOK(pw) {
+			if ok {
+				s.tooManyFailures(ip, true)
+			}
+			w.Header().Set("WWW-Authenticate", `Basic realm="gha-runners", charset="UTF-8"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodPost && r.Header.Get("X-GHA-Runners") == "" {
 			http.Error(w, "missing X-GHA-Runners header", http.StatusForbidden)
 			return
 		}
-		if !c.RequestRebuild() {
-			http.Error(w, "auto-update is off or a rebuild is already pending", http.StatusConflict)
-			return
-		}
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte("rebuild requested; see the status page\n"))
-	}))
-	mux.HandleFunc("GET /{$}", auth(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-		if err := page.Execute(w, c.Snapshot()); err != nil {
-			log.Error("render status page", "error", err)
-		}
-	}))
-	return mux
+		next(w, r)
+	}
 }
 
-var page = template.Must(template.New("status").Funcs(template.FuncMap{
-	"ago": func(t time.Time) string {
-		if t.IsZero() {
-			return "-"
+func (s *server) loginPage(w http.ResponseWriter, r *http.Request) {
+	if s.sessionOK(r) {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	s.render(w, "login", map[string]any{"Error": r.URL.Query().Get("error")})
+}
+
+func (s *server) login(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if s.tooManyFailures(ip, false) {
+		http.Redirect(w, r, "/login?error=Too+many+attempts%3B+wait+a+minute.", http.StatusSeeOther)
+		return
+	}
+	if !s.passwordOK(r.PostFormValue("password")) {
+		s.tooManyFailures(ip, true)
+		s.log.Warn("failed login", "client", ip)
+		time.Sleep(500 * time.Millisecond)
+		http.Redirect(w, r, "/login?error=Wrong+password.", http.StatusSeeOther)
+		return
+	}
+	exp := time.Now().Add(sessionTTL).Unix()
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: s.sign(exp), Path: "/", MaxAge: int(sessionTTL.Seconds()),
+		HttpOnly: true, Secure: secure(r), SameSite: http.SameSiteStrictMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (s *server) logout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: secure(r), SameSite: http.SameSiteStrictMode})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+// ---- pages
+
+func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
+	st := s.c.Snapshot()
+	if st.Phase == "stopped" {
+		http.Error(w, st.Phase+": "+st.Problem, http.StatusServiceUnavailable)
+		return
+	}
+	_, _ = w.Write([]byte(st.Phase + "\n"))
+}
+
+func (s *server) dashboard(w http.ResponseWriter, r *http.Request) {
+	st := s.c.Snapshot()
+	if len(st.Jobs) > 20 {
+		st.Jobs = st.Jobs[:20]
+	}
+	s.render(w, "dashboard", map[string]any{"S": st, "Msg": r.URL.Query().Get("msg"), "Limit": controller.MaxRunnersLimit})
+}
+
+func (s *server) history(w http.ResponseWriter, r *http.Request) {
+	st := s.c.Snapshot()
+	var ok, failed int
+	for _, j := range st.Jobs {
+		switch j.Result {
+		case "succeeded":
+			ok++
+		case "canceled", "skipped":
+		default:
+			failed++
 		}
-		return time.Since(t).Round(time.Second).String() + " ago"
-	},
-	"gib": func(b int64) string {
-		if b < 0 {
-			return "unknown"
+	}
+	s.render(w, "history", map[string]any{"Jobs": st.Jobs, "OK": ok, "Failed": failed})
+}
+
+func (s *server) softwarePage(w http.ResponseWriter, r *http.Request) {
+	image, list, err := s.c.Software(r.Context())
+	data := map[string]any{"Image": image, "Rows": markdownTable(list)}
+	if err != nil {
+		data["Error"] = err.Error()
+	}
+	s.render(w, "software", data)
+}
+
+func (s *server) runnerLogs(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	out, err := s.c.RunnerLogs(r.Context(), name)
+	data := map[string]any{"Name": name, "Logs": out}
+	if err != nil {
+		data["Error"] = err.Error()
+	}
+	s.render(w, "logs", data)
+}
+
+func (s *server) control(w http.ResponseWriter, r *http.Request) {
+	var err error
+	msg := ""
+	switch r.PathValue("action") {
+	case "pause":
+		err, msg = s.c.SetPaused(true), "Paused: no new jobs are taken; running jobs finish."
+	case "resume":
+		err, msg = s.c.SetPaused(false), "Resumed: taking jobs."
+	case "max":
+		n, perr := strconv.Atoi(r.PostFormValue("max"))
+		if perr != nil || n < 1 {
+			err = errBadMax
+		} else {
+			err, msg = s.c.SetMaxRunners(n), "Max runners set to "+strconv.Itoa(n)+"."
 		}
-		return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30))
-	},
-	"dur": func(a, b time.Time) string {
-		if a.IsZero() || b.IsZero() {
-			return "-"
+	case "rebuild":
+		if s.c.RequestRebuild() {
+			msg = "Rebuild requested: the new image is self-tested before runners use it."
+		} else {
+			msg = "Rebuild not started: auto-update is off or a rebuild is already pending."
 		}
-		return max(b.Sub(a), 0).Round(time.Second).String()
-	},
-}).Parse(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="10"><title>gha-runners</title>
-<style>
-:root{color-scheme:light dark;--fg:#1b1f24;--muted:#59636e;--bg:#fff;--line:#d1d9e0;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700}
-@media (prefers-color-scheme:dark){:root{--fg:#e6edf3;--muted:#9198a1;--bg:#0d1117;--line:#3d444d;--ok:#3fb950;--bad:#f85149;--warn:#d29922}}
-body{font:14px/1.5 system-ui,sans-serif;color:var(--fg);background:var(--bg);margin:0 auto;max-width:72rem;padding:1rem}
-h1{font-size:1.3rem;margin:.2rem 0}h2{font-size:1rem;margin:1.5rem 0 .4rem}
-table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.35rem .5rem;text-align:left;vertical-align:top}
-th{color:var(--muted);font-weight:500}.muted{color:var(--muted)}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
-.wrap{overflow-x:auto}pre{white-space:pre-wrap;font-size:12px}
-</style></head><body>
-<h1>gha-runners <span class="muted">{{.Version}}</span></h1>
-<p>Status: <strong class="{{if eq .Phase "running"}}ok{{else if eq .Phase "stopped"}}bad{{else}}warn{{end}}">{{.Phase}}</strong>
-{{if .Problem}} <span class="bad">— {{.Problem}}</span>{{end}}<br>
-<span class="muted">Scale set</span> {{.ScaleSet}}{{if .ScaleSetID}} (#{{.ScaleSetID}}){{end}} · <span class="muted">labels</span> {{range $i, $l := .Labels}}{{if $i}}, {{end}}{{$l}}{{end}}
-· <span class="muted">max runners</span> {{.MaxRunners}} · <span class="muted">image</span> {{.Image}} · <span class="muted">up</span> {{ago .Since}}</p>
-<p><span class="muted">GitHub:</span> {{.Stats.TotalAvailableJobs}} waiting · {{.Stats.TotalAssignedJobs}} assigned · {{.Stats.TotalRunningJobs}} running ·
-{{.Stats.TotalRegisteredRunners}} runners registered ({{.Stats.TotalBusyRunners}} busy)</p>
-{{with .Safeguards}}<p><span class="muted">Disk free:</span> <span class="{{if .DiskLow}}bad{{else}}ok{{end}}">{{gib .DiskFree}}</span>
-<span class="muted">(runners start above {{gib .MinFreeDisk}})</span>{{if .DiskLow}} <strong class="bad">— disk low, no new runners start</strong>{{end}}
-· <span class="muted">matching jobs queued:</span> {{len .Queued}}{{if .Stuck}} <strong class="bad">({{.Stuck}} waiting over {{.StuckAfter}})</strong>{{end}}
-<span class="muted">checked {{ago .CheckedAt}}</span>{{if .CheckError}} <span class="bad">check failed: {{.CheckError}}</span>{{end}}</p>
-{{if .Queued}}<div class="wrap"><table><tr><th>Waiting since</th><th>Repository</th><th>Workflow</th><th>Job</th></tr>
-{{range .Queued}}<tr><td>{{ago .Created}}</td><td>{{.Repo}}</td><td>{{.Workflow}}</td><td><a href="{{.URL}}">{{.Name}}</a></td></tr>{{end}}
-</table></div>{{end}}{{end}}
-{{with .Update}}<p><span class="muted">Runner version:</span> {{if .RunnerVersion}}{{.RunnerVersion}}{{else}}unknown{{end}}
-{{if .Enabled}}· <span class="muted">auto-update:</span> {{if .Result}}{{.Result}}{{else}}first check pending{{end}}{{if .Latest}} (latest release {{.Latest}}, checked {{ago .CheckedAt}}){{end}}{{else}}· <span class="muted">auto-update off</span>{{end}}</p>{{end}}
-{{with .SelfTest}}<p><span class="muted">Image self-test:</span> <span class="{{if eq .Failures 0}}ok{{else}}bad{{end}}">{{.Failures}} failure(s)</span> in {{.Duration}}</p>
-{{if ne .Failures 0}}<pre>{{.Output}}</pre>{{end}}{{end}}
-<h2>Runners</h2>
-{{if .Runners}}<div class="wrap"><table><tr><th>Runner</th><th>Started</th><th>Job</th></tr>
-{{range .Runners}}<tr><td>{{.Name}}{{if not .Finishing.IsZero}} <span class="muted">(finishing)</span>{{end}}{{if .Adopted}} <span class="muted">(adopted)</span>{{end}}</td><td>{{ago .Started}}</td><td>{{with .Job}}{{.Repo}} · {{.Workflow}} · {{.Name}}{{else}}<span class="muted">{{if .Adopted}}job unknown (from before a restart){{else}}waiting for its job{{end}}</span>{{end}}</td></tr>{{end}}
-</table></div>{{else}}<p class="muted">None running.</p>{{end}}
-<h2>Recent jobs</h2>
-{{if .Jobs}}<div class="wrap"><table><tr><th>Finished</th><th>Repository</th><th>Workflow</th><th>Job</th><th>Result</th><th>Queued</th><th>Ran</th></tr>
-{{range .Jobs}}<tr><td>{{ago .Finished}}</td><td>{{.Repo}}</td><td>{{.Workflow}}</td><td>{{.Name}}</td>
-<td class="{{if eq .Result "succeeded"}}ok{{else if eq .Result "canceled"}}warn{{else}}bad{{end}}">{{.Result}}</td>
-<td>{{dur .Queued .Assigned}}</td><td>{{dur .Assigned .Finished}}</td></tr>{{end}}
-</table></div>{{else}}<p class="muted">No jobs yet.</p>{{end}}
-</body></html>`))
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		msg = "Failed: " + err.Error()
+	}
+	s.log.Info("control", "action", r.PathValue("action"), "client", clientIP(r), "result", msg)
+	http.Redirect(w, r, "/?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+}
+
+type webError string
+
+func (e webError) Error() string { return string(e) }
+
+const errBadMax = webError("max runners must be a whole number of at least 1")
+
+func (s *server) apiStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.c.Snapshot())
+}
+
+func (s *server) apiRebuild(w http.ResponseWriter, r *http.Request) {
+	if !s.c.RequestRebuild() {
+		http.Error(w, "auto-update is off or a rebuild is already pending", http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write([]byte("rebuild requested; see the status page\n"))
+}
+
+func (s *server) render(w http.ResponseWriter, name string, data any) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := pages.ExecuteTemplate(w, name, data); err != nil {
+		s.log.Error("render page", "page", name, "error", err)
+	}
+}
+
+// markdownTable turns the rows of a Markdown table into cells (the image's SOFTWARE.md).
+func markdownTable(md string) [][]string {
+	var rows [][]string
+	for _, line := range strings.Split(md, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") || strings.HasPrefix(line, "|---") {
+			continue
+		}
+		var cells []string
+		for _, c := range strings.Split(strings.Trim(line, "|"), "|") {
+			cells = append(cells, strings.TrimSpace(c))
+		}
+		rows = append(rows, cells)
+	}
+	if len(rows) > 0 && len(rows[0]) > 0 && rows[0][0] == "Tool" {
+		rows = rows[1:] // header row
+	}
+	return rows
+}

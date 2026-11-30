@@ -1,6 +1,7 @@
 package runners
 
 import (
+	"archive/tar"
 	"context"
 	"fmt"
 	"io"
@@ -8,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
+	"github.com/docker/docker/pkg/stdcopy"
 
 	"github.com/HeartwinJ/gha-runners/runner"
 )
@@ -126,4 +129,39 @@ docker buildx stop gha-runners >/dev/null 2>&1 || true`
 func (d *Docker) RemoveImage(ctx context.Context, ref string) error {
 	_, err := d.api.ImageRemove(ctx, ref, image.RemoveOptions{PruneChildren: true})
 	return err
+}
+
+// TailLogs returns the last n lines of a container's output.
+func (d *Docker) TailLogs(ctx context.Context, id string, n int) (string, error) {
+	rc, err := d.api.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true, Tail: strconv.Itoa(n)})
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	var buf strings.Builder
+	if _, err := stdcopy.StdCopy(&buf, &buf, io.LimitReader(rc, 4<<20)); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// ReadImageFile reads one file from an image without running it (create a container, copy, remove).
+func (d *Docker) ReadImageFile(ctx context.Context, ref, path string) (string, error) {
+	created, err := d.api.ContainerCreate(ctx, &container.Config{Image: ref, Entrypoint: []string{"true"},
+		Labels: map[string]string{LabelManaged: "true", LabelRole: "inspect"}}, &container.HostConfig{NetworkMode: "none"}, nil, nil, "")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = d.Remove(context.WithoutCancel(ctx), created.ID) }()
+	rc, _, err := d.api.CopyFromContainer(ctx, created.ID, path)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	tr := tar.NewReader(rc)
+	if _, err := tr.Next(); err != nil {
+		return "", err
+	}
+	b, err := io.ReadAll(io.LimitReader(tr, 1<<20))
+	return string(b), err
 }

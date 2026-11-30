@@ -74,7 +74,9 @@ func (c *Controller) watchQueue(ctx context.Context) {
 			return
 		}
 		c.mu.Lock()
-		atCapacity := c.activeRunnersLocked() >= c.cfg.MaxRunners
+		maxRunners := c.maxRunnersLocked()
+		atCapacity := maxRunners > 0 && c.activeRunnersLocked() >= maxRunners
+		paused := c.settings.Paused
 		c.mu.Unlock()
 		stuck := 0
 		var longest time.Duration
@@ -87,7 +89,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 				continue
 			}
 			stuck++
-			if !atCapacity && !alerted[j.ID] {
+			if !atCapacity && !paused && !alerted[j.ID] {
 				alerted[j.ID] = true
 				c.alert(fmt.Sprintf("job waiting %s for a runner although a runner slot is free: %s · %s · %s %s",
 					waited.Round(time.Minute), j.Repo, j.Workflow, j.Name, j.URL))
@@ -96,7 +98,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 		if stuck > 0 && atCapacity && time.Since(lastBusySummary) >= busySummaryEvery {
 			lastBusySummary = time.Now()
 			c.alert(fmt.Sprintf("capacity: %d job(s) waiting, the longest for %s; all %d runners busy",
-				len(jobs), longest.Round(time.Minute), c.cfg.MaxRunners))
+				len(jobs), longest.Round(time.Minute), maxRunners))
 		}
 		for id := range alerted {
 			if !seen[id] {

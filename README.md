@@ -48,9 +48,11 @@ and IO priority than the host's other services.
 - **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
   their runners on start). No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
-- **Status page:** runners, current, queued and recent jobs with their results and queue times, free
-  disk, behind a password. Optionally published through a Cloudflare Tunnel. Alerts also go to the
-  log and, optionally, a Slack/Discord-style webhook.
+- **Web UI:** sign in with the instance password to see runners, queued and recent jobs (with
+  links to GitHub), free disk, the runner version and self-test result; pause/resume taking jobs,
+  change the runner limit, rebuild the image, view a runner's log, and browse the image's software
+  list. Job history (last 1000) and settings survive restarts. Optionally published through a
+  Cloudflare Tunnel. Alerts also go to the log and, optionally, a Slack/Discord-style webhook.
 
 ## Requirements
 
@@ -106,8 +108,9 @@ docker compose up -d --build
 docker compose logs -f controller
 ```
 
-The first start builds both images and runs the runner self-test (a few minutes). The status page is
-at `http://127.0.0.1:8480` on the host (any user name, your password). Then target the runners from
+The first start builds both images and runs the runner self-test (a few minutes). The web UI is at
+`http://127.0.0.1:8480` on the host; sign in with your password. Scripts can use the JSON API with
+HTTP basic auth (any user name, the password): `GET /api/status`, `POST /api/rebuild`. Then target the runners from
 a workflow:
 
 ```yaml
