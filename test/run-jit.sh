@@ -35,6 +35,7 @@ cleanup() {
   trap - INT TERM
   log "stopping: removing runners started by this script"
   docker ps -aq --filter "label=io.gha-runners.run=$(basename "$OUT")" | xargs -r docker rm -f -v >/dev/null
+  gha_chown_back "$OUT"
   exit 130
 }
 trap cleanup INT TERM
@@ -81,4 +82,5 @@ done
 wait
 log "all runners finished"
 column -t -s $'\t' "$OUT/summary.tsv"
+gha_chown_back "$OUT"
 echo "Logs: $OUT"

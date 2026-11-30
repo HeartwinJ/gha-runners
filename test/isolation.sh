@@ -24,6 +24,7 @@ done
 
 LOG="$PWD/gha-runners-isolation-$(hostname -s)-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee "$LOG") 2>&1
+trap 'gha_chown_back "$LOG"' EXIT
 say() { printf '\n>>> %s\n' "$*"; }
 die() { printf '\n!!! ABORT: %s\n' "$*"; exit 1; }
 ok()  { printf '    ok: %s\n' "$*"; }

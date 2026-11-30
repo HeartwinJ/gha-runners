@@ -34,7 +34,7 @@ NEW_POOL=${GHA_RUNNERS_DOCKER_ADDRESS_POOL:-10.200.0.0/16}
 LOG="gha-runners-setup-$(hostname -s)-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee "$LOG") 2>&1
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; gha_chown_back "$LOG"' EXIT
 
 say()  { printf '\n>>> %s\n' "$*"; }
 die()  { printf '\n!!! ABORT: %s\n' "$*"; exit 1; }

@@ -18,3 +18,6 @@ gha_load_env() {
   done < "$f"
   GHA_RUNNERS_ENV_LOADED=$f
 }
+
+# Scripts run under sudo; hand files they create back to the user who ran sudo.
+gha_chown_back() { [[ -n ${SUDO_USER:-} && $EUID -eq 0 ]] && chown -R "$SUDO_USER:" "$@" 2>/dev/null || true; }
