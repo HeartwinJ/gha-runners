@@ -228,3 +228,14 @@ func (c *Client) do(req *http.Request, want int, into any) error {
 	}
 	return json.Unmarshal(body, into)
 }
+
+// LatestRunnerVersion returns the newest actions/runner release version, without the leading "v".
+func (c *Client) LatestRunnerVersion(ctx context.Context) (string, error) {
+	var rel struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := c.get(ctx, "/repos/actions/runner/releases/latest", &rel); err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(rel.TagName, "v"), nil
+}

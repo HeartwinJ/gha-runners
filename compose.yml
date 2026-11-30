@@ -59,6 +59,9 @@ services:
       GHA_RUNNERS_MIN_FREE_DISK: ${GHA_RUNNERS_MIN_FREE_DISK:-}
       GHA_RUNNERS_STUCK_AFTER: ${GHA_RUNNERS_STUCK_AFTER:-}
       GHA_RUNNERS_ALERT_WEBHOOK_URL: ${GHA_RUNNERS_ALERT_WEBHOOK_URL:-}
+      GHA_RUNNERS_AUTO_UPDATE: ${GHA_RUNNERS_AUTO_UPDATE:-}
+      GHA_RUNNERS_UPDATE_EVERY: ${GHA_RUNNERS_UPDATE_EVERY:-}
+      GHA_RUNNERS_STATE_VOLUME: gha-runners-state
       GHA_RUNNERS_NETWORK: gha-runners
       # Services in this stack, as runners reach them. Set a variable to an empty value to turn it off.
       GHA_RUNNERS_MIRROR_DOCKER: ${GHA_RUNNERS_MIRROR_DOCKER-mirror-docker:5000}
@@ -70,6 +73,8 @@ services:
       # Also used to measure free disk (GHA_RUNNERS_MIN_FREE_DISK): keep it on the same filesystem
       # as Docker's data.
       - ${GHA_RUNNERS_CONFIG_DIR:-/etc/gha-runners}:/etc/gha-runners:ro
+      # Controller state (active runner image after an auto-update, build contexts for the builder).
+      - state:/var/lib/gha-runners
     ports:
       # Status page on the host's loopback only; use the tunnel profile to reach it from outside.
       - 127.0.0.1:${GHA_RUNNERS_UI_PORT:-8480}:8080
@@ -142,6 +147,8 @@ networks:
         - subnet: ${GHA_RUNNERS_SUBNET:-10.213.0.0/24}
 
 volumes:
+  state:
+    name: gha-runners-state
   cache-data:
   mirror-docker-data:
   mirror-ghcr-data:

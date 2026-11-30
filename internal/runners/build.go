@@ -1,0 +1,108 @@
+package runners
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/mount"
+
+	"github.com/HeartwinJ/gha-runners/runner"
+)
+
+// LabelRunnerVersion is set on runner images to the actions/runner version they contain.
+const LabelRunnerVersion = "io.gha-runners.runner-version"
+
+// ImageRunnerVersion returns the actions/runner version of an image ("" if unknown) and whether the
+// image exists.
+func (d *Docker) ImageRunnerVersion(ctx context.Context, ref string) (string, bool) {
+	img, err := d.api.ImageInspect(ctx, ref)
+	if err != nil {
+		return "", false
+	}
+	if img.Config == nil {
+		return "", true
+	}
+	return img.Config.Labels[LabelRunnerVersion], true
+}
+
+// BuildRunnerImage builds the runner image for an actions/runner version and tags it. The build runs
+// in a short-lived container with the Docker CLI (BuildKit), which reads the build context from the
+// controller's state volume and talks to the host's Docker engine. Returns the build output.
+func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+	defer cancel()
+	// Write the embedded build context into the state volume.
+	sub := "build-" + strconv.FormatInt(time.Now().Unix(), 36)
+	dir := filepath.Join(d.cfg.StateDir, sub)
+	defer os.RemoveAll(dir)
+	if err := fs.WalkDir(runner.Files, ".", func(p string, e fs.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return err
+		}
+		b, err := runner.Files.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dir, "runner", p)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, b, 0o644)
+	}); err != nil {
+		return "", fmt.Errorf("write build context: %w", err)
+	}
+
+	if _, err := d.api.ImageInspect(ctx, d.cfg.BuilderImage); err != nil {
+		rc, err := d.api.ImagePull(ctx, d.cfg.BuilderImage, image.PullOptions{})
+		if err != nil {
+			return "", fmt.Errorf("pull builder image: %w", err)
+		}
+		_, _ = io.Copy(io.Discard, rc)
+		_ = rc.Close()
+	}
+	ctxDir := "/state/" + sub
+	created, err := d.api.ContainerCreate(ctx, &container.Config{
+		Image: d.cfg.BuilderImage,
+		Cmd: []string{"docker", "build", "--progress=plain", "--platform", "linux/arm64",
+			"--build-arg", "RUNNER_VERSION=" + runnerVersion,
+			"-f", ctxDir + "/runner/Containerfile", "-t", tag, ctxDir},
+		Labels: map[string]string{LabelManaged: "true", LabelRole: "builder"},
+	}, &container.HostConfig{
+		Binds:  []string{"/var/run/docker.sock:/var/run/docker.sock"},
+		Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: d.cfg.StateVolume, Target: "/state", ReadOnly: true}},
+	}, nil, nil, "")
+	if err != nil {
+		return "", fmt.Errorf("create builder container: %w", err)
+	}
+	defer func() { _ = d.Remove(context.WithoutCancel(ctx), created.ID) }()
+	if err := d.api.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+		return "", fmt.Errorf("start builder container: %w", err)
+	}
+	waitC, errC := d.api.ContainerWait(ctx, created.ID, container.WaitConditionNotRunning)
+	var code int64
+	select {
+	case w := <-waitC:
+		code = w.StatusCode
+	case err := <-errC:
+		return "", fmt.Errorf("image build: %w", err)
+	}
+	out, _ := d.logs(context.WithoutCancel(ctx), created.ID)
+	if code != 0 {
+		return out, fmt.Errorf("image build failed (exit %d): %s", code, lastLines(out, 5))
+	}
+	return out, nil
+}
+
+// RemoveImage removes an image tag; errors (e.g. still in use) are returned for logging only.
+func (d *Docker) RemoveImage(ctx context.Context, ref string) error {
+	_, err := d.api.ImageRemove(ctx, ref, image.RemoveOptions{PruneChildren: true})
+	return err
+}

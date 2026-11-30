@@ -12,7 +12,9 @@ FROM docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982
 
 FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
 ARG TARGETARCH
+ARG RUNNER_VERSION
 LABEL io.gha-runners.managed=true \
+      io.gha-runners.runner-version=${RUNNER_VERSION} \
       org.opencontainers.image.source=https://github.com/HeartwinJ/gha-runners \
       org.opencontainers.image.licenses=MIT
 

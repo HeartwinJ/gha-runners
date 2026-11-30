@@ -48,6 +48,13 @@ type Config struct {
 	CheckEvery   time.Duration // how often to look for stuck jobs
 	AlertWebhook string        // optional: POST alerts here (Slack/Discord-style JSON)
 
+	// Runner image updates
+	AutoUpdate   bool          // rebuild the runner image when actions/runner releases a new version
+	UpdateEvery  time.Duration // how often to check for a new release
+	StateDir     string        // controller state (active image, build contexts); a Docker volume
+	StateVolume  string        // that volume's name, mounted into the image builder container
+	BuilderImage string        // Docker CLI image used to build runner images
+
 	// Controller
 	Listen     string
 	UIPassword string
@@ -140,7 +147,16 @@ func Load() (*Config, error) {
 		DiskPath:      get("DISK_PATH", "/etc/gha-runners"),
 		AlertWebhook:  secret("ALERT_WEBHOOK_URL"),
 		CheckEvery:    5 * time.Minute,
+		AutoUpdate:    get("AUTO_UPDATE", "true") != "false",
+		StateDir:      get("STATE_DIR", "/var/lib/gha-runners"),
+		StateVolume:   get("STATE_VOLUME", "gha-runners-state"),
+		BuilderImage:  get("BUILDER_IMAGE", "docker.io/library/docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25"),
 	}
+	every, err := time.ParseDuration(get("UPDATE_EVERY", "6h"))
+	if err != nil || every < time.Minute {
+		errs = append(errs, fmt.Errorf("%sUPDATE_EVERY: must be a duration of at least 1m, like 6h", prefix))
+	}
+	c.UpdateEvery = every
 	stuck, err := time.ParseDuration(get("STUCK_AFTER", "10m"))
 	if err != nil || stuck <= 0 {
 		errs = append(errs, fmt.Errorf("%sSTUCK_AFTER: must be a duration like 10m", prefix))

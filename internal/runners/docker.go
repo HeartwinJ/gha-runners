@@ -56,7 +56,7 @@ func New(cfg *config.Config) (*Docker, error) {
 }
 
 // Preflight checks what runner containers need: the image, the runtime and the network.
-func (d *Docker) Preflight(ctx context.Context) error {
+func (d *Docker) Preflight(ctx context.Context, image string) error {
 	info, err := d.api.Info(ctx)
 	if err != nil {
 		return fmt.Errorf("docker engine not reachable: %w", err)
@@ -64,8 +64,8 @@ func (d *Docker) Preflight(ctx context.Context) error {
 	if _, ok := info.Runtimes[d.cfg.Runtime]; !ok {
 		return fmt.Errorf("docker runtime %q not available on the host (install Sysbox: host/setup.sh)", d.cfg.Runtime)
 	}
-	if _, err := d.api.ImageInspect(ctx, d.cfg.Image); err != nil {
-		return fmt.Errorf("runner image %s not found (build it: docker compose build runner-image): %w", d.cfg.Image, err)
+	if _, err := d.api.ImageInspect(ctx, image); err != nil {
+		return fmt.Errorf("runner image %s not found (build it: docker compose build runner-image): %w", image, err)
 	}
 	if _, err := d.api.NetworkInspect(ctx, d.cfg.Network, network.InspectOptions{}); err != nil {
 		return fmt.Errorf("network %q not found: %w", d.cfg.Network, err)
@@ -98,10 +98,10 @@ func (d *Docker) labels(role, runnerName string) map[string]string {
 }
 
 // StartRunner starts one single-use runner container for the given JIT config.
-func (d *Docker) StartRunner(ctx context.Context, runnerName, jitConfig string) (string, error) {
+func (d *Docker) StartRunner(ctx context.Context, image, runnerName, jitConfig string) (string, error) {
 	env := append([]string{"ACTIONS_RUNNER_INPUT_JITCONFIG=" + jitConfig}, d.cfg.RunnerEnv...)
 	created, err := d.api.ContainerCreate(ctx,
-		&container.Config{Image: d.cfg.Image, Env: env, Labels: d.labels(roleRunner, runnerName)},
+		&container.Config{Image: image, Env: env, Labels: d.labels(roleRunner, runnerName)},
 		d.hostConfig(), nil, nil, runnerName)
 	if err != nil {
 		return "", fmt.Errorf("create runner container: %w", err)
@@ -175,12 +175,12 @@ var selfTestSummary = regexp.MustCompile(`(?m)^self-test: (\d+) failure`)
 
 // SelfTest runs the runner image's built-in self-test with the real runner settings
 // (runtime, limits, slice, network, mirrors, cache) and returns its result.
-func (d *Docker) SelfTest(ctx context.Context) (SelfTestResult, error) {
+func (d *Docker) SelfTest(ctx context.Context, image string) (SelfTestResult, error) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	created, err := d.api.ContainerCreate(ctx,
-		&container.Config{Image: d.cfg.Image, Env: d.cfg.RunnerEnv, Cmd: []string{"self-test"}, Labels: d.labels(roleSelfTest, "")},
+		&container.Config{Image: image, Env: d.cfg.RunnerEnv, Cmd: []string{"self-test"}, Labels: d.labels(roleSelfTest, "")},
 		d.hostConfig(), nil, nil, d.cfg.ScaleSetName+"-selftest-"+strconv.FormatInt(start.Unix(), 36))
 	if err != nil {
 		return SelfTestResult{}, fmt.Errorf("create self-test container: %w", err)

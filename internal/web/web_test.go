@@ -24,14 +24,15 @@ func TestStatusPageRenders(t *testing.T) {
 		},
 		Safeguards: controller.Safeguards{DiskFree: 3 << 30, MinFreeDisk: 15 << 30, DiskLow: true, Stuck: 1, StuckAfter: 10 * time.Minute,
 			Queued: []github.QueuedJob{{Repo: "o/r", Workflow: "CI", Name: "lint", Created: now.Add(-time.Hour), URL: "https://example.com/j"}}},
-		Jobs: []controller.Job{{Repo: "o/r", Name: "build", Result: "succeeded", Queued: now, Assigned: now, Finished: now}},
+		Update: controller.UpdateStatus{Enabled: true, RunnerVersion: "2.338.2", Latest: "2.339.0", Result: "building x", CheckedAt: now},
+		Jobs:   []controller.Job{{Repo: "o/r", Name: "build", Result: "succeeded", Queued: now, Assigned: now, Finished: now}},
 	}
 	var b bytes.Buffer
 	if err := page.Execute(&b, s); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
-	for _, want := range []string{"r1", "(finishing)", "(adopted)", "disk low", "3.0 GiB", "waiting over 10m0s", "lint", "succeeded", "FAIL &lt;x&gt;"} {
+	for _, want := range []string{"r1", "(finishing)", "(adopted)", "disk low", "3.0 GiB", "waiting over 10m0s", "lint", "2.338.2", "building x", "succeeded", "FAIL &lt;x&gt;"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status page lacks %q", want)
 		}

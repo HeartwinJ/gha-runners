@@ -102,6 +102,8 @@ th{color:var(--muted);font-weight:500}.muted{color:var(--muted)}.ok{color:var(--
 {{if .Queued}}<div class="wrap"><table><tr><th>Waiting since</th><th>Repository</th><th>Workflow</th><th>Job</th></tr>
 {{range .Queued}}<tr><td>{{ago .Created}}</td><td>{{.Repo}}</td><td>{{.Workflow}}</td><td><a href="{{.URL}}">{{.Name}}</a></td></tr>{{end}}
 </table></div>{{end}}{{end}}
+{{with .Update}}<p><span class="muted">Runner version:</span> {{if .RunnerVersion}}{{.RunnerVersion}}{{else}}unknown{{end}}
+{{if .Enabled}}· <span class="muted">auto-update:</span> {{if .Result}}{{.Result}}{{else}}first check pending{{end}}{{if .Latest}} (latest release {{.Latest}}, checked {{ago .CheckedAt}}){{end}}{{else}}· <span class="muted">auto-update off</span>{{end}}</p>{{end}}
 {{with .SelfTest}}<p><span class="muted">Image self-test:</span> <span class="{{if eq .Failures 0}}ok{{else}}bad{{end}}">{{.Failures}} failure(s)</span> in {{.Duration}}</p>
 {{if ne .Failures 0}}<pre>{{.Output}}</pre>{{end}}{{end}}
 <h2>Runners</h2>

@@ -41,6 +41,8 @@ type Controller struct {
 	scaleSetID int
 	lastStats  *scaleset.RunnerScaleSetStatistic
 	safe       Safeguards
+	image      string // runner image new runners start from
+	update     UpdateStatus
 }
 
 // Runner is one runner container started by the controller.
@@ -73,6 +75,7 @@ type Status struct {
 	Runners    []Runner
 	Jobs       []Job
 	Safeguards Safeguards
+	Update     UpdateStatus
 	Since      time.Time
 	Version    string
 }
@@ -121,7 +124,8 @@ func (c *Controller) Run(ctx context.Context) error {
 }
 
 func (c *Controller) run(ctx context.Context) error {
-	if err := c.docker.Preflight(ctx); err != nil {
+	c.loadActiveImage(ctx)
+	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
 		return err
 	}
 	if err := c.docker.CleanupSelfTests(ctx); err != nil {
@@ -133,8 +137,8 @@ func (c *Controller) run(ctx context.Context) error {
 
 	if c.cfg.SelfTest {
 		c.setPhase("self-test", "")
-		c.log.Info("running runner image self-test", "image", c.cfg.Image)
-		res, err := c.docker.SelfTest(ctx)
+		c.log.Info("running runner image self-test", "image", c.activeImage())
+		res, err := c.docker.SelfTest(ctx, c.activeImage())
 		c.mu.Lock()
 		c.status.SelfTest = &res
 		c.mu.Unlock()
@@ -166,6 +170,7 @@ func (c *Controller) run(ctx context.Context) error {
 	c.updateDisk()
 	go c.reapLoop(ctx)
 	go c.watchQueue(ctx)
+	go c.updateLoop(ctx)
 	return c.listen(ctx, ss.ID)
 }
 
@@ -300,7 +305,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		c.mu.Lock()
 		c.runners[name] = r
 		c.mu.Unlock()
-		id, err := c.docker.StartRunner(ctx, name, jit.EncodedJITConfig)
+		id, err := c.docker.StartRunner(ctx, c.activeImage(), name, jit.EncodedJITConfig)
 		if err != nil {
 			c.mu.Lock()
 			delete(c.runners, name)
@@ -525,6 +530,7 @@ func (c *Controller) Snapshot() Status {
 	slices.SortFunc(s.Runners, func(a, b Runner) int { return a.Started.Compare(b.Started) })
 	s.Jobs = slices.Clone(c.jobs)
 	s.Safeguards = c.safe
+	s.Update = c.update
 	s.Safeguards.Queued = slices.Clone(c.safe.Queued)
 	return s
 }

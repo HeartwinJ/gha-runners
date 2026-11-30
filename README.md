@@ -40,6 +40,9 @@ and IO priority than the host's other services.
   container its own `binfmt_misc`, so the entrypoint registers the emulator in each runner. Inside a
   runner, x86_64 programs, `docker run --platform linux/amd64 …` and
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.
+- **Updates:** when `actions/runner` publishes a new release, the controller rebuilds the runner
+  image on the host, runs its self-test, and switches new runners to it only if the test passes.
+  (GitHub stops assigning jobs to self-hosted runners that fall too far behind.)
 - **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
   their runners on start). No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
