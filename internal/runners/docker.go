@@ -116,10 +116,10 @@ func (d *Docker) StartRunner(ctx context.Context, runnerName, jitConfig string) 
 // Remove deletes a container together with its anonymous volumes (the runner's inner /var/lib/docker).
 func (d *Docker) Remove(ctx context.Context, id string) error {
 	err := d.api.ContainerRemove(ctx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})
-	if err != nil && !dockerclient.IsErrNotFound(err) {
-		return err
+	if err == nil || dockerclient.IsErrNotFound(err) || strings.Contains(err.Error(), "already in progress") {
+		return nil
 	}
-	return nil
+	return err
 }
 
 // List returns this scale set's runner containers (any state).

@@ -279,13 +279,21 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("generate JIT config: %w", err)
 		}
+		// Track the runner before its container exists, so the reaper never sees an untracked new runner.
+		r := &Runner{Name: name, Started: time.Now()}
+		c.mu.Lock()
+		c.runners[name] = r
+		c.mu.Unlock()
 		id, err := c.docker.StartRunner(ctx, name, jit.EncodedJITConfig)
 		if err != nil {
+			c.mu.Lock()
+			delete(c.runners, name)
+			c.mu.Unlock()
 			c.removeRegistration(context.WithoutCancel(ctx), name)
 			return err
 		}
 		c.mu.Lock()
-		c.runners[name] = &Runner{Name: name, ContainerID: id, Started: time.Now()}
+		r.ContainerID = id
 		c.mu.Unlock()
 		c.log.Info("runner started", "runner", name, "container", id[:12], "running", have+1, "want", want)
 	}
@@ -308,8 +316,9 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 		Runner: j.RunnerName, Result: j.Result, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, Finished: j.FinishTime}
 	c.mu.Lock()
 	r, ok := c.runners[j.RunnerName]
+	var containerID string
 	if ok {
-		delete(c.runners, j.RunnerName)
+		containerID = r.ContainerID
 	}
 	c.jobs = append([]Job{job}, c.jobs...)
 	if len(c.jobs) > keepJobs {
@@ -318,11 +327,19 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
 		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
-	if ok {
-		if err := c.docker.Remove(ctx, r.ContainerID); err != nil {
-			c.log.Error("remove runner container", "runner", r.Name, "error", err)
+	if !ok {
+		return
+	}
+	// Remove the container first and stop tracking it afterwards, so the reaper never mistakes a
+	// runner that is being removed for an unknown one.
+	if containerID != "" {
+		if err := c.docker.Remove(ctx, containerID); err != nil {
+			c.log.Error("remove runner container", "runner", j.RunnerName, "error", err)
 		}
 	}
+	c.mu.Lock()
+	delete(c.runners, j.RunnerName)
+	c.mu.Unlock()
 }
 
 // reapLoop removes runner containers that exited or never got a job, and their registrations.
@@ -353,6 +370,10 @@ func (c *Controller) reap(ctx context.Context) error {
 		seen[ct.RunnerName] = true
 		c.mu.Lock()
 		r, known := c.runners[ct.RunnerName]
+		hasJob, started := false, time.Time{}
+		if known {
+			hasJob, started = r.Job != nil, r.Started
+		}
 		want := 0
 		if c.lastStats != nil {
 			want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
@@ -365,7 +386,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			reason = "not tracked by this controller"
 		case ct.State == "exited" || ct.State == "dead":
 			reason = "container " + ct.State
-		case r.Job == nil && surplus && time.Since(r.Started) > idleRunnerTimeout:
+		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout:
 			reason = "idle without a job"
 		default:
 			continue
@@ -376,7 +397,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			continue
 		}
 		// A runner that finished a job unregisters itself; anything else may still be registered.
-		if !known || r.Job == nil {
+		if !hasJob {
 			c.removeRegistration(ctx, ct.RunnerName)
 		}
 		c.mu.Lock()
