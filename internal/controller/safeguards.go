@@ -53,14 +53,19 @@ func (c *Controller) diskLow() bool {
 	return c.safe.DiskLow
 }
 
-// watchQueue periodically lists queued jobs that match the scale set's labels and alerts once per
-// job that has waited longer than StuckAfter: the scale set should be taking these, so a stuck job
-// means the runners are at capacity for a long time, the disk guard is active, or labels don't match.
+// busySummaryEvery limits the "all runners busy" summary alert.
+const busySummaryEvery = time.Hour
+
+// watchQueue periodically lists queued jobs that match the scale set's labels. A job waiting longer
+// than StuckAfter while a runner slot is free means something is wrong (labels, disk guard, controller,
+// GitHub): alert once per job. When all runners are busy, waiting is expected; send at most one
+// capacity summary per hour instead, so a busy day doesn't produce an alert per job.
 func (c *Controller) watchQueue(ctx context.Context) {
 	if c.rest == nil {
 		return
 	}
 	alerted := map[int64]bool{}
+	var lastBusySummary time.Time
 	t := time.NewTicker(c.cfg.CheckEvery)
 	defer t.Stop()
 	for {
@@ -68,19 +73,30 @@ func (c *Controller) watchQueue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		c.mu.Lock()
+		atCapacity := c.activeRunnersLocked() >= c.cfg.MaxRunners
+		c.mu.Unlock()
 		stuck := 0
+		var longest time.Duration
 		seen := map[int64]bool{}
 		for _, j := range jobs {
 			seen[j.ID] = true
-			if time.Since(j.Created) < c.cfg.StuckAfter {
+			waited := time.Since(j.Created)
+			longest = max(longest, waited)
+			if waited < c.cfg.StuckAfter {
 				continue
 			}
 			stuck++
-			if !alerted[j.ID] {
+			if !atCapacity && !alerted[j.ID] {
 				alerted[j.ID] = true
-				c.alert(fmt.Sprintf("job waiting %s for a runner: %s · %s · %s %s",
-					time.Since(j.Created).Round(time.Minute), j.Repo, j.Workflow, j.Name, j.URL))
+				c.alert(fmt.Sprintf("job waiting %s for a runner although a runner slot is free: %s · %s · %s %s",
+					waited.Round(time.Minute), j.Repo, j.Workflow, j.Name, j.URL))
 			}
+		}
+		if stuck > 0 && atCapacity && time.Since(lastBusySummary) >= busySummaryEvery {
+			lastBusySummary = time.Now()
+			c.alert(fmt.Sprintf("capacity: %d job(s) waiting, the longest for %s; all %d runners busy",
+				len(jobs), longest.Round(time.Minute), c.cfg.MaxRunners))
 		}
 		for id := range alerted {
 			if !seen[id] {
