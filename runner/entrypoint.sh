@@ -119,6 +119,11 @@ YML
     if timeout 600 docker buildx build -q --platform linux/amd64 -t st-x64 --load "$d2" >/dev/null 2>&1 \
        && [ "$(docker run --rm --platform linux/amd64 st-x64 cat /arch 2>/dev/null)" = x86_64 ]
     then ok "buildx --platform linux/amd64 build (RUN step emulated)"; else bad "emulated amd64 build"; fi
+    # x64 glibc program run directly in the runner (needs the image's amd64 multiarch libraries)
+    d3=$(mktemp -d); c=$(docker create --platform linux/amd64 docker.io/library/busybox:1.37.0-glibc 2>/dev/null || true)
+    [ -n "$c" ] && docker cp -q "$c:/bin/busybox" "$d3/busybox" 2>/dev/null; [ -n "$c" ] && docker rm "$c" >/dev/null 2>&1
+    a=$("$d3/busybox" uname -m 2>&1 || true)
+    [ "$a" = x86_64 ] && ok "x64 glibc binary runs directly in the runner (uname -m = x86_64)" || bad "x64 binary in runner ($a)"
   else bad "binfmt qemu-x86_64 not registered (x64 emulation unavailable)"; fi
 
   # mirrors / cache server, only when configured

@@ -16,7 +16,7 @@ and IO priority than the host's other services.
 ## How it works
 
 - **Runner image** (`runner/`): the official `ghcr.io/actions/actions-runner` image plus Docker Engine,
-  Docker Compose, build tools, ffmpeg and a QEMU x86_64 emulator. The entrypoint starts the inner
+  Docker Compose, build tools, ffmpeg, a QEMU x86_64 emulator and x86_64 runtime libraries. The entrypoint starts the inner
   Docker engine and runs exactly one job from a just-in-time (JIT) runner configuration.
 - **Isolation:** runner containers use the `sysbox-runc` runtime: user namespaces (container root maps
   to an unprivileged host uid), a private `/proc` and `/sys`, and Docker-in-Docker without
@@ -25,7 +25,7 @@ and IO priority than the host's other services.
   `gha-runners.slice`, a systemd slice with a combined ceiling and low CPU/IO weight.
 - **x64 on arm64:** QEMU user-mode emulation. Sysbox gives every container its own `binfmt_misc`,
   so the host's QEMU registration isn't visible inside; the entrypoint registers the emulator in each
-  runner. Inside a runner, `docker run --platform linux/amd64 …` and
+  runner. Inside a runner, x86_64 programs, `docker run --platform linux/amd64 …` and
   `docker buildx build --platform linux/amd64 …` work, at emulation speed.
 - **Disk:** the runner's inner `/var/lib/docker` is an anonymous Docker volume, deleted together with
   the container (`docker rm -v`).
@@ -55,8 +55,22 @@ sudo bash test/isolation.sh    # build the runner image, run its self-test under
 `test/isolation.sh` needs no GitHub access. It starts one runner with the configured limits and checks
 inside it: Docker Engine, Compose (`up --wait`, healthchecks, host networking), published ports, inner
 container limits, `docker build`, buildx with the `docker-container` driver, and x64 containers and
-builds. It then removes the runner and checks that nothing was left behind. Every script writes a
-`.log` file to the current directory.
+builds, and an x64 program run directly in the runner. It then removes the runner and checks that
+nothing was left behind. Every script writes a `.log` file to the current directory.
+
+### Running real jobs (manual, until the controller exists)
+
+```bash
+# where the GitHub CLI is logged in as a repository admin: one single-use runner registration per line
+test/jit-configs.sh <owner/repo> 10 my-label > jit.txt
+
+# on the host: run them, at most GHA_RUNNERS_MAX_RUNNERS at a time; each takes one job and is removed
+sudo bash test/run-jit.sh jit.txt
+```
+
+Workflows target these runners with `runs-on: [self-hosted, my-label]`. `test/run-jit.sh` prints a
+summary per runner (job, exit code, duration, peak memory and processes). Remove leftover registrations
+with `test/jit-configs.sh <owner/repo> --cleanup`.
 
 ## Configuration
 
@@ -81,6 +95,8 @@ All settings are environment variables prefixed `GHA_RUNNERS_`, read in this ord
 | `GHA_RUNNERS_RUNNER_CPU_SHARES` | `256` | Per-runner CPU weight |
 | `GHA_RUNNERS_MIRROR_DOCKER` / `_MIRROR_GHCR` | empty | `host:port` of pull-through registry mirrors |
 | `GHA_RUNNERS_CACHE_URL` | empty | Self-hosted Actions cache server base URL |
+| `GHA_RUNNERS_MAX_RUNNERS` | `2` | Runners at once (`test/run-jit.sh`) |
+| `GHA_RUNNERS_IDLE_TIMEOUT` | `1800` | Seconds a runner may wait for a job before removal (`test/run-jit.sh`) |
 
 ## Known limitations
 

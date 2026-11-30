@@ -28,6 +28,24 @@ RUN apt-get update \
       iptables nftables libatomic1 build-essential zip xz-utils wget zstd \
  && rm -rf /var/lib/apt/lists/*
 
+# x86_64 runtime libraries (multiarch), so x64-only tools a job downloads (e.g. Android's aapt2 and
+# build-tools) run under QEMU. On arm64, amd64 packages come from archive/security.ubuntu.com, while
+# the existing ports.ubuntu.com sources only serve arm64.
+RUN set -e; case "$TARGETARCH" in \
+      arm64) \
+        sed -i '/^Types:/a Architectures: arm64' /etc/apt/sources.list.d/ubuntu.sources; \
+        printf '%s\n' 'Types: deb' 'URIs: http://archive.ubuntu.com/ubuntu/' 'Suites: noble noble-updates' \
+          'Components: main universe' 'Architectures: amd64' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' '' \
+          'Types: deb' 'URIs: http://security.ubuntu.com/ubuntu/' 'Suites: noble-security' \
+          'Components: main universe' 'Architectures: amd64' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          > /etc/apt/sources.list.d/ubuntu-amd64.sources; \
+        dpkg --add-architecture amd64; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends libc6:amd64 libstdc++6:amd64 zlib1g:amd64; \
+        test -e /lib64/ld-linux-x86-64.so.2; \
+        rm -rf /var/lib/apt/lists/* ;; \
+    esac
+
 # Docker Compose v2 plugin, pinned per arch.
 ARG COMPOSE_VERSION=v5.7.2
 ARG COMPOSE_SHA256_arm64=e3afd91588e494ff309fced4ad40c5fa93ababe54c1c2eeffe90865719d8d0db
