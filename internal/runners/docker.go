@@ -113,6 +113,19 @@ func (d *Docker) StartRunner(ctx context.Context, runnerName, jitConfig string) 
 	return created.ID, nil
 }
 
+// WaitExit waits up to timeout for the container to stop on its own. It reports whether it did.
+func (d *Docker) WaitExit(ctx context.Context, id string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	waitC, errC := d.api.ContainerWait(ctx, id, container.WaitConditionNotRunning)
+	select {
+	case <-waitC:
+		return true
+	case err := <-errC:
+		return dockerclient.IsErrNotFound(err)
+	}
+}
+
 // Remove deletes a container together with its anonymous volumes (the runner's inner /var/lib/docker).
 func (d *Docker) Remove(ctx context.Context, id string) error {
 	err := d.api.ContainerRemove(ctx, id, container.RemoveOptions{Force: true, RemoveVolumes: true})

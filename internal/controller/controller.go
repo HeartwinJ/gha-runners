@@ -46,6 +46,7 @@ type Runner struct {
 	ContainerID string
 	Started     time.Time
 	Job         *Job
+	Finishing   time.Time // set when its job completed; the container is being removed
 }
 
 // Job is a job handled by one of our runners.
@@ -267,7 +268,7 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 // reconcile starts runners until there is one per assigned job (up to MaxRunners).
 func (c *Controller) reconcile(ctx context.Context) error {
 	c.mu.Lock()
-	want, have := 0, len(c.runners)
+	want, have := 0, c.activeRunnersLocked()
 	if c.lastStats != nil {
 		want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
 	}
@@ -319,6 +320,7 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	var containerID string
 	if ok {
 		containerID = r.ContainerID
+		r.Finishing = time.Now()
 	}
 	c.jobs = append([]Job{job}, c.jobs...)
 	if len(c.jobs) > keepJobs {
@@ -327,19 +329,45 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
 		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
-	if !ok {
-		return
+	if ok {
+		// In the background, so other messages aren't held up while the runner shuts down.
+		go c.retire(context.WithoutCancel(ctx), j.RunnerName, containerID)
 	}
-	// Remove the container first and stop tracking it afterwards, so the reaper never mistakes a
-	// runner that is being removed for an unknown one.
+}
+
+// retireGrace is how long a runner may take to exit on its own after its job (it stops its inner
+// Docker engine first); after that it is removed by force. retireStale is when the reaper takes over.
+const (
+	retireGrace = time.Minute
+	retireStale = 3 * time.Minute
+)
+
+// retire waits for a finished runner's container to exit, removes it with its storage and stops
+// tracking it. On failure the runner stays tracked, and the reaper retries after retireStale.
+func (c *Controller) retire(ctx context.Context, name, containerID string) {
 	if containerID != "" {
+		if !c.docker.WaitExit(ctx, containerID, retireGrace) {
+			c.log.Warn("runner did not exit after its job; removing it by force", "runner", name)
+		}
 		if err := c.docker.Remove(ctx, containerID); err != nil {
-			c.log.Error("remove runner container", "runner", j.RunnerName, "error", err)
+			c.log.Warn("remove runner container; will retry", "runner", name, "error", err)
+			return
 		}
 	}
 	c.mu.Lock()
-	delete(c.runners, j.RunnerName)
+	delete(c.runners, name)
 	c.mu.Unlock()
+}
+
+// activeRunnersLocked counts runners that have not finished their job. Caller holds c.mu.
+func (c *Controller) activeRunnersLocked() int {
+	n := 0
+	for _, r := range c.runners {
+		if r.Finishing.IsZero() {
+			n++
+		}
+	}
+	return n
 }
 
 // reapLoop removes runner containers that exited or never got a job, and their registrations.
@@ -370,20 +398,24 @@ func (c *Controller) reap(ctx context.Context) error {
 		seen[ct.RunnerName] = true
 		c.mu.Lock()
 		r, known := c.runners[ct.RunnerName]
-		hasJob, started := false, time.Time{}
+		hasJob, started, finishing := false, time.Time{}, time.Time{}
 		if known {
-			hasJob, started = r.Job != nil, r.Started
+			hasJob, started, finishing = r.Job != nil, r.Started, r.Finishing
 		}
 		want := 0
 		if c.lastStats != nil {
 			want = min(c.cfg.MaxRunners, c.lastStats.TotalAssignedJobs)
 		}
-		surplus := len(c.runners) > want
+		surplus := c.activeRunnersLocked() > want
 		c.mu.Unlock()
 		var reason string
 		switch {
 		case !known:
 			reason = "not tracked by this controller"
+		case !finishing.IsZero() && time.Since(finishing) < retireStale:
+			continue // being retired after its job
+		case !finishing.IsZero():
+			reason = "still present after its job"
 		case ct.State == "exited" || ct.State == "dead":
 			reason = "container " + ct.State
 		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout:

@@ -92,7 +92,7 @@ th{color:var(--muted);font-weight:500}.muted{color:var(--muted)}.ok{color:var(--
 {{if ne .Failures 0}}<pre>{{.Output}}</pre>{{end}}{{end}}
 <h2>Runners</h2>
 {{if .Runners}}<div class="wrap"><table><tr><th>Runner</th><th>Started</th><th>Job</th></tr>
-{{range .Runners}}<tr><td>{{.Name}}</td><td>{{ago .Started}}</td><td>{{with .Job}}{{.Repo}} · {{.Workflow}} · {{.Name}}{{else}}<span class="muted">waiting for its job</span>{{end}}</td></tr>{{end}}
+{{range .Runners}}<tr><td>{{.Name}}{{if not .Finishing.IsZero}} <span class="muted">(finishing)</span>{{end}}</td><td>{{ago .Started}}</td><td>{{with .Job}}{{.Repo}} · {{.Workflow}} · {{.Name}}{{else}}<span class="muted">waiting for its job</span>{{end}}</td></tr>{{end}}
 </table></div>{{else}}<p class="muted">None running.</p>{{end}}
 <h2>Recent jobs</h2>
 {{if .Jobs}}<div class="wrap"><table><tr><th>Finished</th><th>Repository</th><th>Workflow</th><th>Job</th><th>Result</th><th>Queued</th><th>Ran</th></tr>

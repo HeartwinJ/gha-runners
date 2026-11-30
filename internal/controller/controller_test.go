@@ -2,6 +2,7 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	"github.com/actions/scaleset"
 )
@@ -26,5 +27,16 @@ func TestWorkflowName(t *testing.T) {
 		if got := workflowName(in); got != want {
 			t.Errorf("workflowName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestActiveRunnersExcludesFinishing(t *testing.T) {
+	c := &Controller{runners: map[string]*Runner{
+		"a": {Name: "a"},
+		"b": {Name: "b", Finishing: time.Now()},
+		"c": {Name: "c", Job: &Job{}},
+	}}
+	if got := c.activeRunnersLocked(); got != 2 {
+		t.Fatalf("activeRunnersLocked = %d, want 2", got)
 	}
 }
