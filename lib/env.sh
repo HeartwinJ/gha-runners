@@ -16,7 +16,7 @@ gha_load_env() {
     if [[ $v =~ ^\"(.*)\"$ || $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
     export "$k=$v"
   done < "$f"
-  GHA_RUNNERS_ENV_LOADED=$f
+  export GHA_RUNNERS_ENV_LOADED=$f # read by the scripts that source this file
 }
 
 # Scripts run under sudo; hand files they create back to the user who ran sudo.

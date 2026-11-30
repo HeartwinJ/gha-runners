@@ -42,6 +42,7 @@ if [ -n "${GHA_RUNNERS_MIRROR_GHCR:-}" ]; then
   printf 'server = "https://ghcr.io"\n\n[host."http://%s"]\n  capabilities = ["pull", "resolve"]\n' "$GHA_RUNNERS_MIRROR_GHCR" \
     | sudo tee /etc/docker/certs.d/ghcr.io/hosts.toml >/dev/null
 fi
+# shellcheck disable=SC2024  # the log is meant to be written by the runner user, not root
 sudo dockerd --host "$DOCKER_HOST" --group docker >/tmp/dockerd.log 2>&1 &
 for _ in $(seq 120); do docker version >/dev/null 2>&1 && break; sleep 0.5; done
 docker version >/dev/null 2>&1 || { echo "dockerd did not start" >&2; tail -40 /tmp/dockerd.log >&2; exit 1; }

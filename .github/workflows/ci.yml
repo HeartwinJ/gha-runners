@@ -1,0 +1,44 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with: { go-version-file: go.mod }
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: bash syntax
+        run: for f in host/*.sh runner/*.sh test/*.sh lib/*.sh; do bash -n "$f"; done
+      - name: shellcheck
+        run: shellcheck -S warning host/*.sh runner/*.sh test/*.sh lib/*.sh
+      - name: compose file
+        run: docker compose config -q && COMPOSE_PROFILES=tunnel docker compose config -q
+
+  images:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: build runner and controller images (amd64)
+        run: docker compose build
+      - name: runner image contents
+        run: docker run --rm --entrypoint cat localhost/gha-runner:dev /usr/share/gha-runners/SOFTWARE.md
