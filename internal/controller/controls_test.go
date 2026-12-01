@@ -1,20 +1,23 @@
 package controller
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/HeartwinJ/gha-runners/internal/config"
+	"github.com/actions/scaleset"
 )
 
 func testController(t *testing.T) *Controller {
 	t.Helper()
 	return &Controller{
-		cfg:     &config.Config{MaxRunners: 2, StateDir: t.TempDir(), GitHubURL: "https://github.com/acme"},
-		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		runners: map[string]*Runner{},
+		cfg:      &config.Config{MaxRunners: 2, StateDir: t.TempDir(), GitHubURL: "https://github.com/acme"},
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		runners:  map[string]*Runner{},
+		queuedAt: map[int64]time.Time{},
 	}
 }
 
@@ -69,5 +72,30 @@ func TestJobURL(t *testing.T) {
 	c.cfg.GitHubURL = "https://ghe.example.com/acme"
 	if got := c.jobURL("acme", "app", 1); got != "https://ghe.example.com/acme/app/actions/runs/1" {
 		t.Fatalf("GHES jobURL = %q", got)
+	}
+}
+
+// The message handlers run under the scale-set listener; a deadlock there stops the listener
+// (the scale set shows offline on GitHub) and everything else that takes the controller's lock.
+func TestJobMessagesDontDeadlock(t *testing.T) {
+	c := testController(t)
+	c.runners["r1"] = &Runner{Name: "r1", Started: time.Now()}
+	q := time.Now().Add(-time.Minute)
+	base := scaleset.JobMessageBase{RunnerRequestID: 7, QueueTime: q}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.noteQueued(&base, time.Now())
+		c.jobStarted(&scaleset.JobStarted{JobMessageBase: base, RunnerName: "r1"})
+		delete(c.runners, "r1") // no container to retire
+		c.jobCompleted(context.Background(), &scaleset.JobCompleted{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7}, RunnerName: "r1"})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("job message handlers deadlocked")
+	}
+	if len(c.jobs) != 1 || !c.jobs[0].Queued.Equal(q) {
+		t.Fatalf("history = %+v, want one job queued at %v", c.jobs, q)
 	}
 }

@@ -388,10 +388,11 @@ func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time 
 }
 
 func (c *Controller) jobStarted(j *scaleset.JobStarted) {
+	queued := c.queueTime(&j.JobMessageBase, false) // takes c.mu itself, so before locking
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	job := &Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Queued: c.queueTime(&j.JobMessageBase, false), Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
+		Runner: j.RunnerName, Queued: queued, Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
 	if r, ok := c.runners[j.RunnerName]; ok {
 		r.Job = job
 	}
