@@ -120,6 +120,18 @@ func TestDashboardAndControls(t *testing.T) {
 			t.Fatalf("GET %s: %d", path, resp.StatusCode)
 		}
 	}
+	// Live refresh after the session is gone: htmx is sent to the login page instead of a redirect body.
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req.Header.Set("HX-Request", "true")
+	if resp, err := noRedirect().Do(req); err != nil || resp.Header.Get("HX-Redirect") != "/login" {
+		t.Fatalf("htmx request without session: %v %v", err, resp.Header)
+	}
+	// Static assets need no session and versioned URLs are cached.
+	resp, err := http.Get(srv.URL + assetURL("app.css"))
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Cache-Control"), "immutable") {
+		t.Fatalf("static asset: %v %v", err, resp)
+	}
+	resp.Body.Close()
 	if resp := post(t, srv, "/control/pause", nil, ck, false); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("control without origin not refused: %d", resp.StatusCode)
 	}
@@ -166,17 +178,32 @@ func TestTemplatesRender(t *testing.T) {
 		Safeguards: controller.Safeguards{DiskFree: 3 << 30, MinFreeDisk: 15 << 30, DiskLow: true, Stuck: 1, StuckAfter: 10 * time.Minute,
 			Queued: []github.QueuedJob{{Repo: "o/r", Workflow: "CI", Name: "lint", Created: now.Add(-time.Hour), URL: "https://example.com/j"}}},
 		Update: controller.UpdateStatus{Enabled: true, RunnerVersion: "2.338.2", Latest: "2.339.0", Result: "building x", CheckedAt: now},
-		Jobs:   []controller.Job{{Repo: "o/r", Name: "build", Result: "succeeded", Queued: now, Assigned: now, Finished: now}},
+		Jobs: []controller.Job{
+			{Repo: "o/r", Name: "build", Result: "succeeded", Queued: now.Add(-90 * time.Second), Assigned: now.Add(-80 * time.Second), Finished: now},
+			{Repo: "o/r", Name: "test", Result: "failed", Queued: now.Add(-50 * time.Second), Assigned: now.Add(-20 * time.Second), Finished: now},
+		},
 	}
 	var b bytes.Buffer
-	if err := pages.ExecuteTemplate(&b, "dashboard", map[string]any{"S": s, "Msg": "hello", "Limit": 4}); err != nil {
+	if err := pages.ExecuteTemplate(&b, "dashboard", dashboardData(s, "hello", now)); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
-	for _, want := range []string{"r1", "(finishing)", "(adopted)", "disk low", "3.0 GiB", "waiting over 10m0s", "lint",
+	for _, want := range []string{"r1", "(finishing)", "(adopted)", "disk low", "3.0 GiB", "waiting over 10m", "lint",
 		"2.338.2", "building x", "succeeded", "FAIL &lt;x&gt;", "hello", `value="2" selected`, "/runners/r1/logs"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dashboard lacks %q", want)
+		}
+	}
+	// 24 h summary: 2 jobs, 1 failed, median pickup (10s, 30s) = 20s, median run (80s, 20s) = 50s.
+	for _, want := range []string{"50%", "1 failed", "median pickup <span class=\"font-medium text-base-content\">20s</span>", ">50s<"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dashboard summary lacks %q", want)
+		}
+	}
+	for d, want := range map[time.Duration]string{42 * time.Second: "42s", 103 * time.Second: "1m 43s", 2 * time.Hour: "2h",
+		3*time.Hour + 12*time.Minute + 5*time.Second: "3h 12m", 50 * time.Hour: "2d 2h"} {
+		if got := human(d); got != want {
+			t.Errorf("human(%v) = %q, want %q", d, got, want)
 		}
 	}
 	rows := markdownTable("# x\n\n| Tool | Version |\n|---|---|\n| git | 2.5 |\n| gh | 2.1 |\n")
