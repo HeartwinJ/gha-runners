@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,8 +41,8 @@ type Controller struct {
 	jobs          []Job              // most recent first
 	scaleSetID    int
 	lastStats     *scaleset.RunnerScaleSetStatistic
-	slotFreed     time.Time           // last time a runner stopped counting as active (see slotFreeLongEnough)
-	queuedAt      map[int64]time.Time // by runner request: when the job was queued (see noteQueued)
+	slotFreed     time.Time            // last time a runner stopped counting as active (see slotFreeLongEnough)
+	queuedAt      map[string]time.Time // by job key: when the job was queued (see noteQueued)
 	safe          Safeguards
 	image         string // runner image new runners start from
 	update        UpdateStatus
@@ -115,7 +116,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	return &Controller{
 		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
 		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
-		runners: map[string]*Runner{}, queuedAt: map[int64]time.Time{}, rebuildNow: make(chan struct{}, 1),
+		runners: map[string]*Runner{}, queuedAt: map[string]time.Time{}, rebuildNow: make(chan struct{}, 1),
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
 	}, nil
@@ -286,10 +287,10 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			}
 		}
 		for _, j := range msg.JobAssignedMessages {
-			c.noteQueued(&j.JobMessageBase, time.Now())
+			c.noteQueued(&j.JobMessageBase, time.Time{})
 		}
 		for _, j := range msg.JobStartedMessages {
-			c.noteQueued(&j.JobMessageBase, time.Now())
+			c.noteQueued(&j.JobMessageBase, time.Time{})
 			c.jobStarted(j)
 		}
 		for _, j := range msg.JobCompletedMessages {
@@ -344,44 +345,72 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	return nil
 }
 
+// jobKeys identifies a job across its messages: by job ID, and by runner request ID when set.
+// Not every message type carries both (in practice JobStarted and JobCompleted arrive without a
+// runner request ID), so a job is remembered under each key it has and looked up by any of them.
+func jobKeys(b *scaleset.JobMessageBase) []string {
+	var keys []string
+	if b.JobID != "" {
+		keys = append(keys, "job:"+b.JobID)
+	}
+	if b.RunnerRequestID != 0 {
+		keys = append(keys, "req:"+strconv.FormatInt(b.RunnerRequestID, 10))
+	}
+	return keys
+}
+
 // noteQueued remembers when a job was queued, from the first message about it (JobAvailable, then
 // JobAssigned or JobStarted). GitHub's JobCompleted messages carry no queue time, and the others
-// don't always either; then the scale-set assign time is used, else the time the message arrived.
-func (c *Controller) noteQueued(b *scaleset.JobMessageBase, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.queuedAt[b.RunnerRequestID]; ok {
-		return
-	}
+// don't always either; then the scale-set assign time is used, else arrived (the arrival time of a
+// JobAvailable message; zero for later messages, which arrive after the job was assigned).
+func (c *Controller) noteQueued(b *scaleset.JobMessageBase, arrived time.Time) {
+	c.log.Debug("job message", "type", b.MessageType, "jobId", b.JobID, "runnerRequestId", b.RunnerRequestID,
+		"queueTime", b.QueueTime, "scaleSetAssignTime", b.ScaleSetAssignTime)
+	keys := jobKeys(b)
 	t := b.QueueTime
 	if t.IsZero() {
 		t = b.ScaleSetAssignTime
 	}
 	if t.IsZero() {
-		t = now
+		t = arrived
 	}
+	if len(keys) == 0 || t.IsZero() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.queuedAt) >= maxQueuedAt { // jobs whose completion was never seen (e.g. cancelled before a runner)
-		for id, q := range c.queuedAt {
-			if now.Sub(q) > 24*time.Hour {
-				delete(c.queuedAt, id)
+		for k, q := range c.queuedAt {
+			if time.Since(q) > 24*time.Hour {
+				delete(c.queuedAt, k)
 			}
 		}
 	}
-	c.queuedAt[b.RunnerRequestID] = t
+	for _, k := range keys {
+		if _, ok := c.queuedAt[k]; !ok {
+			c.queuedAt[k] = t
+		}
+	}
 }
 
 // maxQueuedAt bounds the queue-time map; older entries are dropped when it is full.
-const maxQueuedAt = 1000
+const maxQueuedAt = 2000
 
-// queueTime is the job's queue time from the message, else from noteQueued. done forgets the job.
+// queueTime is the job's queue time from the message, else from noteQueued (zero if unknown).
+// done forgets the job.
 func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t, ok := c.queuedAt[b.RunnerRequestID]
-	if done {
-		delete(c.queuedAt, b.RunnerRequestID)
+	var t time.Time
+	for _, k := range jobKeys(b) {
+		if q, ok := c.queuedAt[k]; ok && t.IsZero() {
+			t = q
+		}
+		if done {
+			delete(c.queuedAt, k)
+		}
 	}
-	if !b.QueueTime.IsZero() || !ok {
+	if !b.QueueTime.IsZero() {
 		return b.QueueTime
 	}
 	return t

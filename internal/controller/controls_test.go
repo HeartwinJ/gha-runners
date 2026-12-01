@@ -17,7 +17,7 @@ func testController(t *testing.T) *Controller {
 		cfg:      &config.Config{MaxRunners: 2, StateDir: t.TempDir(), GitHubURL: "https://github.com/acme"},
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		runners:  map[string]*Runner{},
-		queuedAt: map[int64]time.Time{},
+		queuedAt: map[string]time.Time{},
 	}
 }
 
@@ -81,14 +81,14 @@ func TestJobMessagesDontDeadlock(t *testing.T) {
 	c := testController(t)
 	c.runners["r1"] = &Runner{Name: "r1", Started: time.Now()}
 	q := time.Now().Add(-time.Minute)
-	base := scaleset.JobMessageBase{RunnerRequestID: 7, QueueTime: q}
+	base := scaleset.JobMessageBase{JobID: "7", QueueTime: q}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		c.noteQueued(&base, time.Now())
 		c.jobStarted(&scaleset.JobStarted{JobMessageBase: base, RunnerName: "r1"})
 		delete(c.runners, "r1") // no container to retire
-		c.jobCompleted(context.Background(), &scaleset.JobCompleted{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7}, RunnerName: "r1"})
+		c.jobCompleted(context.Background(), &scaleset.JobCompleted{JobMessageBase: scaleset.JobMessageBase{JobID: "7"}, RunnerName: "r1"})
 	}()
 	select {
 	case <-done:
