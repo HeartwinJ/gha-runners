@@ -56,8 +56,19 @@ func (c *Controller) diskLow() bool {
 // busySummaryEvery limits the "all runners busy" summary alert.
 const busySummaryEvery = time.Hour
 
+// slotFreeGrace is how long a runner slot must have been free before a waiting job counts as stuck.
+// Between one runner finishing and the next one starting, a slot is free for a few seconds; a check
+// that lands in that gap must not report the jobs queued behind the busy runners.
+const slotFreeGrace = 2 * time.Minute
+
+// slotFreeLongEnough reports whether a runner slot has been free for at least slotFreeGrace:
+// below capacity now, and no runner has finished or been removed within the grace period.
+func slotFreeLongEnough(atCapacity bool, slotFreed, now time.Time) bool {
+	return !atCapacity && now.Sub(slotFreed) >= slotFreeGrace
+}
+
 // watchQueue periodically lists queued jobs that match the scale set's labels. A job waiting longer
-// than StuckAfter while a runner slot is free means something is wrong (labels, disk guard, controller,
+// than StuckAfter while a runner slot has been free for slotFreeGrace means something is wrong (labels, disk guard, controller,
 // GitHub): alert once per job. When all runners are busy, waiting is expected; send at most one
 // capacity summary per hour instead, so a busy day doesn't produce an alert per job.
 func (c *Controller) watchQueue(ctx context.Context) {
@@ -77,6 +88,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 		maxRunners := c.maxRunnersLocked()
 		atCapacity := maxRunners > 0 && c.activeRunnersLocked() >= maxRunners
 		paused := c.settings.Paused
+		slotFree := slotFreeLongEnough(atCapacity, c.slotFreed, time.Now())
 		c.mu.Unlock()
 		stuck := 0
 		var longest time.Duration
@@ -89,7 +101,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 				continue
 			}
 			stuck++
-			if !atCapacity && !paused && !alerted[j.ID] {
+			if slotFree && !paused && !alerted[j.ID] {
 				alerted[j.ID] = true
 				c.alert(fmt.Sprintf("job waiting %s for a runner although a runner slot is free: %s · %s · %s %s",
 					waited.Round(time.Minute), j.Repo, j.Workflow, j.Name, j.URL))

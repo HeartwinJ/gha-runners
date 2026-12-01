@@ -70,3 +70,42 @@ func TestImageRepo(t *testing.T) {
 		}
 	}
 }
+
+func TestContainerGone(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name string
+		r    Runner
+		want bool
+	}{
+		{"new runner, container not created yet", Runner{Started: now.Add(-30 * time.Second)}, false},
+		{"running runner whose container vanished", Runner{Started: now.Add(-10 * time.Minute)}, true},
+		{"finished runner, container being removed", Runner{Started: now.Add(-10 * time.Minute), Finishing: now.Add(-5 * time.Second)}, false},
+		{"finished runner, removal never completed", Runner{Started: now.Add(-10 * time.Minute), Finishing: now.Add(-retireStale)}, true},
+	}
+	for _, tc := range cases {
+		if got := containerGone(&tc.r, now); got != tc.want {
+			t.Errorf("%s: containerGone = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestSlotFreeLongEnough(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name       string
+		atCapacity bool
+		slotFreed  time.Time
+		want       bool
+	}{
+		{"all runners busy", true, time.Time{}, false},
+		{"slot freed a second ago (next runner starting)", false, now.Add(-time.Second), false},
+		{"slot free for longer than the grace period", false, now.Add(-slotFreeGrace), true},
+		{"never at capacity since start", false, time.Time{}, true},
+	}
+	for _, tc := range cases {
+		if got := slotFreeLongEnough(tc.atCapacity, tc.slotFreed, now); got != tc.want {
+			t.Errorf("%s: slotFreeLongEnough = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -40,6 +40,7 @@ type Controller struct {
 	jobs          []Job              // most recent first
 	scaleSetID    int
 	lastStats     *scaleset.RunnerScaleSetStatistic
+	slotFreed     time.Time // last time a runner stopped counting as active (see slotFreeLongEnough)
 	safe          Safeguards
 	image         string // runner image new runners start from
 	update        UpdateStatus
@@ -359,6 +360,7 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	if ok {
 		containerID = r.ContainerID
 		r.Finishing = time.Now()
+		c.slotFreed = r.Finishing
 	}
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
@@ -469,18 +471,32 @@ func (c *Controller) reap(ctx context.Context) error {
 		}
 		c.mu.Lock()
 		delete(c.runners, ct.RunnerName)
+		c.slotFreed = time.Now()
 		c.mu.Unlock()
 	}
 	// Tracked runners whose container disappeared (removed by hand, Docker restart, ...).
 	c.mu.Lock()
+	now := time.Now()
 	for name, r := range c.runners {
-		if !seen[name] && time.Since(r.Started) > time.Minute {
+		if !seen[name] && containerGone(r, now) {
 			c.log.Warn("runner container is gone", "runner", name)
 			delete(c.runners, name)
+			c.slotFreed = now
 		}
 	}
 	c.mu.Unlock()
 	return nil
+}
+
+// containerGone reports whether a tracked runner whose container is missing from the container list
+// disappeared unexpectedly. A new runner's container may not exist yet, and a finished runner's
+// container is being removed by retire (Docker stops listing it before the removal returns), so
+// both get time before the runner counts as gone.
+func containerGone(r *Runner, now time.Time) bool {
+	if now.Sub(r.Started) <= time.Minute {
+		return false
+	}
+	return r.Finishing.IsZero() || now.Sub(r.Finishing) >= retireStale
 }
 
 // adoptRunners takes over the runners of an earlier controller run (a redeploy or restart must not
