@@ -106,6 +106,7 @@ services:
       REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
       REGISTRY_PROXY_TTL: ${GHA_RUNNERS_MIRROR_TTL:-168h}
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_LOG_LEVEL: info # the image's default config logs at debug
       OTEL_TRACES_EXPORTER: none
     volumes: [mirror-docker-data:/var/lib/registry]
     networks: [gha-runners]
