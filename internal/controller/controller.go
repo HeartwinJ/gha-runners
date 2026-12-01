@@ -40,7 +40,8 @@ type Controller struct {
 	jobs          []Job              // most recent first
 	scaleSetID    int
 	lastStats     *scaleset.RunnerScaleSetStatistic
-	slotFreed     time.Time // last time a runner stopped counting as active (see slotFreeLongEnough)
+	slotFreed     time.Time           // last time a runner stopped counting as active (see slotFreeLongEnough)
+	queuedAt      map[int64]time.Time // by runner request: when the job was queued (see noteQueued)
 	safe          Safeguards
 	image         string // runner image new runners start from
 	update        UpdateStatus
@@ -114,7 +115,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	return &Controller{
 		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
 		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
-		runners: map[string]*Runner{}, rebuildNow: make(chan struct{}, 1),
+		runners: map[string]*Runner{}, queuedAt: map[int64]time.Time{}, rebuildNow: make(chan struct{}, 1),
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
 	}, nil
@@ -277,13 +278,18 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		if len(msg.JobAvailableMessages) > 0 {
 			ids := make([]int64, 0, len(msg.JobAvailableMessages))
 			for _, j := range msg.JobAvailableMessages {
+				c.noteQueued(&j.JobMessageBase, time.Now())
 				ids = append(ids, j.RunnerRequestID)
 			}
 			if _, err := s.sess.AcquireJobs(ctx, ids); err != nil {
 				return fmt.Errorf("acquire jobs: %w", err)
 			}
 		}
+		for _, j := range msg.JobAssignedMessages {
+			c.noteQueued(&j.JobMessageBase, time.Now())
+		}
 		for _, j := range msg.JobStartedMessages {
+			c.noteQueued(&j.JobMessageBase, time.Now())
 			c.jobStarted(j)
 		}
 		for _, j := range msg.JobCompletedMessages {
@@ -338,11 +344,54 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	return nil
 }
 
+// noteQueued remembers when a job was queued, from the first message about it (JobAvailable, then
+// JobAssigned or JobStarted). GitHub's JobCompleted messages carry no queue time, and the others
+// don't always either; then the scale-set assign time is used, else the time the message arrived.
+func (c *Controller) noteQueued(b *scaleset.JobMessageBase, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.queuedAt[b.RunnerRequestID]; ok {
+		return
+	}
+	t := b.QueueTime
+	if t.IsZero() {
+		t = b.ScaleSetAssignTime
+	}
+	if t.IsZero() {
+		t = now
+	}
+	if len(c.queuedAt) >= maxQueuedAt { // jobs whose completion was never seen (e.g. cancelled before a runner)
+		for id, q := range c.queuedAt {
+			if now.Sub(q) > 24*time.Hour {
+				delete(c.queuedAt, id)
+			}
+		}
+	}
+	c.queuedAt[b.RunnerRequestID] = t
+}
+
+// maxQueuedAt bounds the queue-time map; older entries are dropped when it is full.
+const maxQueuedAt = 1000
+
+// queueTime is the job's queue time from the message, else from noteQueued. done forgets the job.
+func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t, ok := c.queuedAt[b.RunnerRequestID]
+	if done {
+		delete(c.queuedAt, b.RunnerRequestID)
+	}
+	if !b.QueueTime.IsZero() || !ok {
+		return b.QueueTime
+	}
+	return t
+}
+
 func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	job := &Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
+		Runner: j.RunnerName, Queued: c.queueTime(&j.JobMessageBase, false), Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
 	if r, ok := c.runners[j.RunnerName]; ok {
 		r.Job = job
 	}
@@ -351,7 +400,7 @@ func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 
 func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted) {
 	job := Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Result: j.Result, Queued: j.QueueTime, Assigned: j.RunnerAssignTime, Finished: j.FinishTime,
+		Runner: j.RunnerName, Result: j.Result, Queued: c.queueTime(&j.JobMessageBase, true), Assigned: j.RunnerAssignTime, Finished: j.FinishTime,
 		URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
 	c.recordJob(job)
 	c.mu.Lock()

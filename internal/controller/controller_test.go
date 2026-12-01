@@ -109,3 +109,30 @@ func TestSlotFreeLongEnough(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueTime(t *testing.T) {
+	c := &Controller{queuedAt: map[int64]time.Time{}}
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// JobAvailable without a queue time: the arrival time is kept; later messages don't move it.
+	c.noteQueued(&scaleset.JobMessageBase{RunnerRequestID: 1}, t0)
+	c.noteQueued(&scaleset.JobMessageBase{RunnerRequestID: 1, ScaleSetAssignTime: t0.Add(time.Minute)}, t0.Add(2*time.Minute))
+	if got := c.queueTime(&scaleset.JobMessageBase{RunnerRequestID: 1}, false); !got.Equal(t0) {
+		t.Fatalf("queue time from JobAvailable = %v, want %v", got, t0)
+	}
+	// JobCompleted carries no queue time: the remembered one is used, then forgotten.
+	if got := c.queueTime(&scaleset.JobMessageBase{RunnerRequestID: 1}, true); !got.Equal(t0) {
+		t.Fatalf("queue time at completion = %v, want %v", got, t0)
+	}
+	if _, ok := c.queuedAt[1]; ok {
+		t.Fatal("completed job still remembered")
+	}
+	// A queue time in the message wins; the scale-set assign time is the fallback.
+	c.noteQueued(&scaleset.JobMessageBase{RunnerRequestID: 2, ScaleSetAssignTime: t0}, t0.Add(time.Hour))
+	if got := c.queueTime(&scaleset.JobMessageBase{RunnerRequestID: 2}, true); !got.Equal(t0) {
+		t.Fatalf("fallback to scale-set assign time = %v, want %v", got, t0)
+	}
+	q := t0.Add(-time.Minute)
+	if got := c.queueTime(&scaleset.JobMessageBase{RunnerRequestID: 3, QueueTime: q}, true); !got.Equal(q) {
+		t.Fatalf("queue time from the message = %v, want %v", got, q)
+	}
+}
