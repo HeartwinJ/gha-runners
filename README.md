@@ -50,7 +50,8 @@ and IO priority than the host's other services.
   their runners on start). No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
 - **Web UI:** sign in with the instance password to see runners, queued and recent jobs (with
-  links to GitHub), free disk, the runner version and self-test result; pause/resume taking jobs,
+  links to GitHub), 24-hour pickup/run times and success rate, free disk, the runner version and
+  self-test result, refreshing live; light and dark themes; pause/resume taking jobs,
   change the runner limit, rebuild the image, view a runner's log, and browse the image's software
   list. Job history (last 1000) and settings survive restarts. Optionally published through a
   Cloudflare Tunnel. Alerts also go to the log and, optionally, a Slack/Discord-style webhook.
@@ -140,6 +141,14 @@ container's environment (from the stack's `.env` or your deployment tool), then
   limits (no GitHub needed), then checks nothing was left behind.
 - `test/jit-configs.sh` + `test/run-jit.sh`: run single-use runners from just-in-time configs made
   with the GitHub CLI, without the controller. Useful to test the image against real workflows.
+
+## Changing the web UI
+
+The pages are Go templates (`internal/web/templates.go`) styled with Tailwind CSS and daisyUI, with
+htmx for live refresh and Lucide icons. The built CSS, scripts, font and icon set are committed in
+`internal/web/static` and `internal/web/icons_gen.go`, so building the controller needs only Go.
+After changing the templates, `internal/web/ui/app.css` or the icon list in `internal/web/ui/build.mjs`,
+rebuild them with Node: `cd internal/web/ui && npm ci && npm run build` (CI checks they are current).
 
 ## Known limitations
 

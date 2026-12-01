@@ -1,0 +1,136 @@
+@import "tailwindcss" source(none);
+@source "../templates.go";
+@source "../static/app.js";
+
+@plugin "daisyui" {
+  themes: false;
+  logs: false;
+}
+
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("/static/inter.woff2") format("woff2-variations");
+}
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Zinc neutrals with an indigo accent. */
+@plugin "daisyui/theme" {
+  name: "light";
+  default: true;
+  color-scheme: light;
+  --color-base-100: oklch(100% 0 0);
+  --color-base-200: oklch(98.5% 0 0);
+  --color-base-300: oklch(92% 0.004 286);
+  --color-base-content: oklch(21% 0.006 286);
+  --color-primary: oklch(51% 0.23 277);
+  --color-primary-content: oklch(98% 0.01 277);
+  --color-secondary: oklch(55% 0.2 300);
+  --color-secondary-content: oklch(98% 0.01 300);
+  --color-accent: oklch(60% 0.13 185);
+  --color-accent-content: oklch(98% 0.01 185);
+  --color-neutral: oklch(27% 0.006 286);
+  --color-neutral-content: oklch(98% 0 0);
+  --color-info: oklch(58% 0.18 250);
+  --color-info-content: oklch(98% 0.01 250);
+  --color-success: oklch(60% 0.15 155);
+  --color-success-content: oklch(98% 0.02 155);
+  --color-warning: oklch(70% 0.16 70);
+  --color-warning-content: oklch(25% 0.05 70);
+  --color-error: oklch(58% 0.22 25);
+  --color-error-content: oklch(98% 0.01 25);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+@plugin "daisyui/theme" {
+  name: "dark";
+  prefersdark: true;
+  color-scheme: dark;
+  --color-base-100: oklch(18% 0.005 286);
+  --color-base-200: oklch(15% 0.005 286);
+  --color-base-300: oklch(27% 0.006 286);
+  --color-base-content: oklch(96% 0.002 286);
+  --color-primary: oklch(64% 0.2 277);
+  --color-primary-content: oklch(98% 0.01 277);
+  --color-secondary: oklch(65% 0.2 300);
+  --color-secondary-content: oklch(98% 0.01 300);
+  --color-accent: oklch(70% 0.13 185);
+  --color-accent-content: oklch(20% 0.03 185);
+  --color-neutral: oklch(27% 0.006 286);
+  --color-neutral-content: oklch(96% 0 0);
+  --color-info: oklch(68% 0.15 250);
+  --color-info-content: oklch(20% 0.03 250);
+  --color-success: oklch(70% 0.16 155);
+  --color-success-content: oklch(20% 0.04 155);
+  --color-warning: oklch(78% 0.15 75);
+  --color-warning-content: oklch(22% 0.05 75);
+  --color-error: oklch(66% 0.2 22);
+  --color-error-content: oklch(98% 0.01 22);
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv11", "ss01";
+  }
+  body {
+    background-color: var(--color-base-200);
+  }
+}
+
+@layer components {
+  .card-panel {
+    @apply rounded-box border border-base-300 bg-base-100 shadow-xs;
+  }
+  .stat-label {
+    @apply flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-base-content/60;
+  }
+  .table-modern :where(thead th) {
+    @apply bg-base-200/60 text-xs font-medium uppercase tracking-wide text-base-content/60;
+  }
+  .table-modern :where(tbody tr) {
+    @apply transition-colors hover:bg-base-200/50;
+  }
+  .live-dot {
+    @apply relative inline-flex size-2 shrink-0 rounded-full;
+  }
+  .live-dot.pulse::after {
+    content: "";
+    @apply absolute inset-0 animate-ping rounded-full bg-inherit opacity-75;
+  }
+}
+
+/* Unlayered so they win over daisyUI's layered defaults. */
+.btn-default {
+  --btn-bg: var(--color-base-100);
+  --btn-border: var(--color-base-300);
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+}
+.btn-default:hover {
+  --btn-bg: var(--color-base-200);
+}
+.badge-muted {
+  border-color: transparent;
+  background-color: color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  color: color-mix(in oklab, var(--color-base-content) 75%, transparent);
+}

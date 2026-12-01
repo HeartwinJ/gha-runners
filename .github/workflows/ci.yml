@@ -23,6 +23,20 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  web-assets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with: { node-version: 24 }
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with: { go-version-file: go.mod }
+      - name: rebuild UI assets
+        working-directory: internal/web/ui
+        run: npm ci --ignore-scripts && npm run build
+      - name: committed assets are current
+        run: git diff --exit-code -- internal/web
+
   scripts:
     runs-on: ubuntu-24.04
     steps:

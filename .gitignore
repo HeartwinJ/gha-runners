@@ -3,3 +3,5 @@
 # local settings
 *.env
 !gha-runners.env.example
+# UI build dependencies (internal/web/ui)
+node_modules/

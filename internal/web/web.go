@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type server struct {
 // Handler returns the HTTP handler.
 //
 //	/healthz        200 while the controller works (no auth; for the container health check)
+//	/static/...     CSS, JS, font, icon (no auth)
 //	/login          sign in with the instance password (session cookie)
 //	/, /history, /software, /runners/{name}/logs   pages (session)
 //	/control/...    POST forms: pause, resume, max runners, rebuild (session + same-origin check)
@@ -53,6 +55,10 @@ func Handler(c *controller.Controller, password string, log *slog.Logger) http.H
 	s := &server{c: c, log: log, password: sha256.Sum256([]byte(password)), key: key, failures: map[string][]time.Time{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.Handle("GET /static/", serveStatic())
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, assetURL("favicon.svg"), http.StatusMovedPermanently)
+	})
 	mux.HandleFunc("GET /login", s.loginPage)
 	mux.HandleFunc("POST /login", s.login)
 	mux.HandleFunc("POST /logout", s.page(s.logout))
@@ -69,7 +75,8 @@ func Handler(c *controller.Controller, password string, log *slog.Logger) http.H
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; "+
+			"connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
 		next.ServeHTTP(w, r)
@@ -157,6 +164,12 @@ func sameOrigin(r *http.Request) bool {
 func (s *server) page(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.sessionOK(r) {
+			if r.Header.Get("HX-Request") != "" {
+				// A live-refresh request after the session expired: send the whole page to the login.
+				w.Header().Set("HX-Redirect", "/login")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -247,26 +260,89 @@ func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) dashboard(w http.ResponseWriter, r *http.Request) {
-	st := s.c.Snapshot()
-	if len(st.Jobs) > 20 {
-		st.Jobs = st.Jobs[:20]
+	s.render(w, "dashboard", dashboardData(s.c.Snapshot(), r.URL.Query().Get("msg"), time.Now()))
+}
+
+func dashboardData(st controller.Status, msg string, now time.Time) map[string]any {
+	busy := 0
+	for _, rn := range st.Runners {
+		if rn.Job != nil && rn.Finishing.IsZero() {
+			busy++
+		}
 	}
-	s.render(w, "dashboard", map[string]any{"S": st, "Msg": r.URL.Query().Get("msg"), "Limit": controller.MaxRunnersLimit})
+	recent := st.Jobs
+	if len(recent) > 15 {
+		recent = recent[:15]
+	}
+	return map[string]any{"S": st, "Msg": msg, "Limit": controller.MaxRunnersLimit, "Busy": busy, "Recent": recent,
+		"Day": summarize(st.Jobs, now.Add(-24*time.Hour)), "Uptime": now.Sub(st.Since)}
+}
+
+// daySummary describes the jobs finished since a point in time.
+type daySummary struct {
+	Total, OK, Failed, SuccessPct, QueueN, RunnerMinutes int
+	MedianQueue, MedianRun                               time.Duration
+}
+
+func summarize(jobs []controller.Job, since time.Time) daySummary {
+	var d daySummary
+	var queue, run []time.Duration
+	var total time.Duration
+	for _, j := range jobs {
+		if j.Finished.Before(since) {
+			continue
+		}
+		d.Total++
+		switch j.Result {
+		case "succeeded":
+			d.OK++
+		case "canceled", "skipped":
+		default:
+			d.Failed++
+		}
+		if !j.Queued.IsZero() && !j.Assigned.IsZero() {
+			queue = append(queue, max(j.Assigned.Sub(j.Queued), 0))
+		}
+		if !j.Assigned.IsZero() {
+			r := max(j.Finished.Sub(j.Assigned), 0)
+			run = append(run, r)
+			total += r
+		}
+	}
+	if d.Total > 0 {
+		d.SuccessPct = d.OK * 100 / d.Total
+	}
+	d.QueueN = len(queue)
+	d.MedianQueue, d.MedianRun = median(queue), median(run)
+	d.RunnerMinutes = int(total.Minutes() + 0.5)
+	return d
+}
+
+func median(ds []time.Duration) time.Duration {
+	if len(ds) == 0 {
+		return 0
+	}
+	slices.Sort(ds)
+	if len(ds)%2 == 1 {
+		return ds[len(ds)/2]
+	}
+	return (ds[len(ds)/2-1] + ds[len(ds)/2]) / 2
 }
 
 func (s *server) history(w http.ResponseWriter, r *http.Request) {
 	st := s.c.Snapshot()
-	var ok, failed int
+	var ok, failed, canceled int
 	for _, j := range st.Jobs {
 		switch j.Result {
 		case "succeeded":
 			ok++
 		case "canceled", "skipped":
+			canceled++
 		default:
 			failed++
 		}
 	}
-	s.render(w, "history", map[string]any{"Jobs": st.Jobs, "OK": ok, "Failed": failed})
+	s.render(w, "history", map[string]any{"Jobs": st.Jobs, "OK": ok, "Failed": failed, "Canceled": canceled})
 }
 
 func (s *server) softwarePage(w http.ResponseWriter, r *http.Request) {
