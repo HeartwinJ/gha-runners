@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -41,7 +42,9 @@ func main() {
 		log.Error("startup", "error", err)
 		os.Exit(1)
 	}
-	srv := &http.Server{Addr: cfg.Listen, Handler: web.Handler(c, cfg.UIPassword, log), ReadHeaderTimeout: 10 * time.Second}
+	// BaseContext: live (SSE) streams end on SIGTERM instead of holding up Shutdown.
+	srv := &http.Server{Addr: cfg.Listen, Handler: web.Handler(c, cfg.UIPassword, log), ReadHeaderTimeout: 10 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("status page", "error", err)

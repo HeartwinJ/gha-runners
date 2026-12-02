@@ -145,6 +145,34 @@ func (d *Docker) TailLogs(ctx context.Context, id string, n int) (string, error)
 	return buf.String(), nil
 }
 
+// FollowLogs streams a container's output from its last tail lines until the container stops or
+// ctx ends. Close the reader when done.
+func (d *Docker) FollowLogs(ctx context.Context, id string, tail int) (io.ReadCloser, error) {
+	rc, err := d.api.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true, Follow: true, Tail: strconv.Itoa(tail)})
+	if err != nil {
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		_, err := stdcopy.StdCopy(pw, pw, rc)
+		_ = rc.Close()
+		_ = pw.CloseWithError(err)
+	}()
+	return struct {
+		io.Reader
+		io.Closer
+	}{pr, closers{pr, rc}}, nil
+}
+
+type closers []io.Closer
+
+func (cs closers) Close() error {
+	for _, c := range cs {
+		_ = c.Close()
+	}
+	return nil
+}
+
 // ReadImageFile reads one file from an image without running it (create a container, copy, remove).
 func (d *Docker) ReadImageFile(ctx context.Context, ref, path string) (string, error) {
 	created, err := d.api.ContainerCreate(ctx, &container.Config{Image: ref, Entrypoint: []string{"true"},

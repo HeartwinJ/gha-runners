@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-// static holds the UI assets. app.css, htmx.min.js, inter.woff2, favicon.svg and icons_gen.go are
-// built by internal/web/ui (npm run build) and committed, so building the controller needs only Go.
+// static holds the UI assets. app.js and theme.js are written by hand; app.css, preact.js, icons.js,
+// inter.woff2, favicon.svg and icons_gen.go are built by internal/web/ui (npm run build) and
+// committed, so building the controller needs only Go.
 //
 //go:embed static
 var staticFiles embed.FS
@@ -66,7 +67,11 @@ func serveStatic() http.Handler {
 		if r.URL.Query().Get("v") != "" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
+			// Unversioned (modules app.js imports): revalidate, cheaply via the content hash.
 			w.Header().Set("Cache-Control", "no-cache")
+			if h, ok := assetHash[strings.TrimPrefix(r.URL.Path, "/static/")]; ok {
+				w.Header().Set("ETag", `"`+h+`"`)
+			}
 		}
 		files.ServeHTTP(w, r)
 	})

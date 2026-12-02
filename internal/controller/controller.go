@@ -41,8 +41,8 @@ type Controller struct {
 	jobs          []Job              // most recent first
 	scaleSetID    int
 	lastStats     *scaleset.RunnerScaleSetStatistic
-	slotFreed     time.Time            // last time a runner stopped counting as active (see slotFreeLongEnough)
-	queuedAt      map[string]time.Time // by job key: when the job was queued (see noteQueued)
+	slotFreed     time.Time             // last time a runner stopped counting as active (see slotFreeLongEnough)
+	queuedAt      map[string]queuedTime // by job key: when the job was queued (see noteQueued)
 	safe          Safeguards
 	image         string // runner image new runners start from
 	update        UpdateStatus
@@ -50,7 +50,13 @@ type Controller struct {
 	settings      Settings
 	listener      *listener.Listener
 	historyWrites int
-	software      string // cached SOFTWARE.md of softwareFor
+	jobSeq        int64
+	events        []Event // activity log, most recent first
+	eventSeq      int64
+	eventWrites   int
+	changed       chan struct{} // closed and replaced on every change (see touchLocked)
+	queueRecheck  chan struct{} // asks watchQueue for an early check
+	software      string        // cached SOFTWARE.md of softwareFor
 	softwareFor   string
 }
 
@@ -62,33 +68,55 @@ type Runner struct {
 	Job         *Job
 	Finishing   time.Time // set when its job completed; the container is being removed
 	Adopted     bool      // started by an earlier controller run; its job (if any) is unknown here
+	AdoptedBusy bool      // adopted while running a job (which job is unknown)
 }
 
 // Job is a job handled by one of our runners.
 type Job struct {
+	Seq                                  int64 // grows by one per recorded job (renumbered at start)
 	Repo, Workflow, Name, Runner, Result string
 	URL                                  string // the workflow run on GitHub
 	Queued, Assigned, Finished           time.Time
+	QueuedExact                          bool // Queued is GitHub's queue time, not an estimate (see noteQueued)
+}
+
+// SelfTestRun is a self-test of one image.
+type SelfTestRun struct {
+	Image string
+	At    time.Time
+	runners.SelfTestResult
+	Error string // the self-test could not run
 }
 
 // Status is the controller state shown on the status page.
 type Status struct {
-	Phase      string // starting, self-test, running, stopped
+	Phase      string // starting, self-test, connecting, running, reconnecting, stopped
 	Problem    string
 	ScaleSet   string
 	ScaleSetID int
 	Labels     []string
 	MaxRunners int // current limit (0 while paused)
 	Paused     bool
+	Capacity   Capacity
 	Image      string
-	SelfTest   *runners.SelfTestResult
+	SelfTest   *SelfTestRun // of the active image (nil: not run)
 	Stats      scaleset.RunnerScaleSetStatistic
+	StatsAt    time.Time // when GitHub last sent Stats
 	Runners    []Runner
 	Jobs       []Job
+	Events     []Event
 	Safeguards Safeguards
 	Update     UpdateStatus
 	Since      time.Time
 	Version    string
+}
+
+// Capacity describes the runner limit independent of pausing.
+type Capacity struct {
+	Limit    int  // runners allowed when not paused
+	Default  int  // GHA_RUNNERS_MAX_RUNNERS
+	Override bool // Limit was set in the web UI
+	Max      int  // MaxRunnersLimit: the most the UI may set
 }
 
 // New creates a controller; nothing is contacted until Run.
@@ -116,7 +144,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	return &Controller{
 		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
 		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
-		runners: map[string]*Runner{}, queuedAt: map[string]time.Time{}, rebuildNow: make(chan struct{}, 1),
+		runners: map[string]*Runner{}, queuedAt: map[string]queuedTime{}, rebuildNow: make(chan struct{}, 1),
+		queueRecheck: make(chan struct{}, 1), changed: make(chan struct{}),
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
 	}, nil
@@ -135,8 +164,10 @@ func (c *Controller) Run(ctx context.Context) error {
 func (c *Controller) run(ctx context.Context) error {
 	c.loadSettings()
 	c.loadHistory()
+	c.loadEvents()
+	c.info("controller " + Version + " started")
 	c.mu.Lock()
-	c.status.MaxRunners, c.status.Paused = c.maxRunnersLocked(), c.settings.Paused
+	c.syncSettingsLocked()
 	c.mu.Unlock()
 	c.loadActiveImage(ctx)
 	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
@@ -150,13 +181,20 @@ func (c *Controller) run(ctx context.Context) error {
 	}
 
 	if c.cfg.SelfTest {
+		img := c.activeImage()
 		c.setPhase("self-test", "")
-		c.log.Info("running runner image self-test", "image", c.activeImage())
-		res, err := c.docker.SelfTest(ctx, c.activeImage())
+		c.log.Info("running runner image self-test", "image", img)
+		res, err := c.docker.SelfTest(ctx, img)
+		run := &SelfTestRun{Image: img, At: time.Now(), SelfTestResult: res}
+		if err != nil {
+			run.Error = err.Error()
+		}
 		c.mu.Lock()
-		c.status.SelfTest = &res
+		c.status.SelfTest = run
+		c.touchLocked()
 		c.mu.Unlock()
 		if err != nil {
+			c.event(Event{Level: "error", Text: "self-test of " + img + " could not run: " + err.Error()})
 			return fmt.Errorf("runner image self-test: %w", err)
 		}
 		if res.Failures != 0 {
@@ -165,9 +203,11 @@ func (c *Controller) run(ctx context.Context) error {
 					c.log.Error("self-test", "check", strings.TrimSpace(line))
 				}
 			}
+			c.event(Event{Level: "error", Text: fmt.Sprintf("self-test of %s: %d failure(s); no runners will start", img, res.Failures)})
 			return fmt.Errorf("runner image self-test: %d failure(s); no runners will start (see the status page)", res.Failures)
 		}
 		c.log.Info("self-test passed", "duration", res.Duration.Round(time.Second))
+		c.info("self-test of " + img + " passed in " + res.Duration.Round(time.Second).String())
 	}
 
 	ss, err := c.ensureScaleSet(ctx)
@@ -177,11 +217,13 @@ func (c *Controller) run(ctx context.Context) error {
 	c.mu.Lock()
 	c.scaleSetID = ss.ID
 	c.status.ScaleSetID = ss.ID
+	c.touchLocked()
 	c.mu.Unlock()
 	c.gh.SetSystemInfo(scaleset.SystemInfo{System: "gha-runners", Version: Version, ScaleSetID: ss.ID})
-	c.setPhase("running", "")
+	c.setPhase("connecting", "")
 
 	c.updateDisk()
+	go c.diskLoop(ctx)
 	go c.reapLoop(ctx)
 	go c.watchQueue(ctx)
 	go c.updateLoop(ctx)
@@ -233,6 +275,7 @@ func (c *Controller) ensureScaleSet(ctx context.Context) (*scaleset.RunnerScaleS
 func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 	owner, _ := os.Hostname()
 	backoff := 5 * time.Second
+	connectedOnce := false
 	for {
 		err := func() error {
 			sess, err := c.gh.MessageSessionClient(ctx, scaleSetID, owner)
@@ -250,6 +293,12 @@ func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 			c.setListener(l)
 			defer c.setListener(nil)
 			c.setPhase("running", "")
+			if connectedOnce {
+				c.info("reconnected to GitHub")
+			} else {
+				c.info("connected to GitHub; listening for jobs")
+			}
+			connectedOnce = true
 			backoff = 5 * time.Second
 			return l.Run(ctx, &scaler{c: c, sess: sess})
 		}()
@@ -257,7 +306,8 @@ func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 			return ctx.Err()
 		}
 		c.log.Error("listener stopped; reconnecting", "error", err, "in", backoff)
-		c.setPhase("running", "reconnecting to GitHub: "+err.Error())
+		c.setPhase("reconnecting", err.Error())
+		c.event(Event{Level: "error", Text: "lost the GitHub connection (" + err.Error() + "); retrying in " + backoff.String()})
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -296,10 +346,15 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 		for _, j := range msg.JobCompletedMessages {
 			c.jobCompleted(ctx, j)
 		}
+		if len(msg.JobAvailableMessages)+len(msg.JobStartedMessages)+len(msg.JobCompletedMessages) > 0 {
+			c.requestQueueCheck()
+		}
 		if msg.Statistics != nil {
 			c.mu.Lock()
 			c.lastStats = msg.Statistics
 			c.status.Stats = *msg.Statistics
+			c.status.StatsAt = time.Now()
+			c.touchLocked()
 			c.mu.Unlock()
 		}
 	}
@@ -328,18 +383,23 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		r := &Runner{Name: name, Started: time.Now()}
 		c.mu.Lock()
 		c.runners[name] = r
+		c.touchLocked()
 		c.mu.Unlock()
 		id, err := c.docker.StartRunner(ctx, c.activeImage(), name, jit.EncodedJITConfig)
 		if err != nil {
 			c.mu.Lock()
 			delete(c.runners, name)
+			c.touchLocked()
 			c.mu.Unlock()
 			c.removeRegistration(context.WithoutCancel(ctx), name)
+			c.event(Event{Level: "error", Runner: name, Text: "runner " + name + " could not start: " + err.Error()})
 			return err
 		}
 		c.mu.Lock()
 		r.ContainerID = id
+		c.touchLocked()
 		c.mu.Unlock()
+		c.event(Event{Runner: name, Text: "runner " + name + " started for an assigned job"})
 		c.log.Info("runner started", "runner", name, "container", id[:12], "running", have+1, "want", want)
 	}
 	return nil
@@ -367,30 +427,37 @@ func (c *Controller) noteQueued(b *scaleset.JobMessageBase, arrived time.Time) {
 	c.log.Debug("job message", "type", b.MessageType, "jobId", b.JobID, "runnerRequestId", b.RunnerRequestID,
 		"queueTime", b.QueueTime, "scaleSetAssignTime", b.ScaleSetAssignTime)
 	keys := jobKeys(b)
-	t := b.QueueTime
-	if t.IsZero() {
-		t = b.ScaleSetAssignTime
+	q := queuedTime{t: b.QueueTime, exact: true}
+	if q.t.IsZero() {
+		q = queuedTime{t: b.ScaleSetAssignTime}
 	}
-	if t.IsZero() {
-		t = arrived
+	if q.t.IsZero() {
+		q.t = arrived
 	}
-	if len(keys) == 0 || t.IsZero() {
+	if len(keys) == 0 || q.t.IsZero() {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.queuedAt) >= maxQueuedAt { // jobs whose completion was never seen (e.g. cancelled before a runner)
-		for k, q := range c.queuedAt {
-			if time.Since(q) > 24*time.Hour {
+		for k, old := range c.queuedAt {
+			if time.Since(old.t) > 24*time.Hour {
 				delete(c.queuedAt, k)
 			}
 		}
 	}
 	for _, k := range keys {
-		if _, ok := c.queuedAt[k]; !ok {
-			c.queuedAt[k] = t
+		if old, ok := c.queuedAt[k]; !ok || (q.exact && !old.exact) {
+			c.queuedAt[k] = q
 		}
 	}
+}
+
+// queuedTime is when a job was queued; exact if GitHub said so, else an estimate that is later than
+// the real queue time (the scale-set assign time or when the controller heard of the job).
+type queuedTime struct {
+	t     time.Time
+	exact bool
 }
 
 // maxQueuedAt bounds the queue-time map; older entries are dropped when it is full.
@@ -398,12 +465,12 @@ const maxQueuedAt = 2000
 
 // queueTime is the job's queue time from the message, else from noteQueued (zero if unknown).
 // done forgets the job.
-func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time {
+func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) queuedTime {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var t time.Time
+	var t queuedTime
 	for _, k := range jobKeys(b) {
-		if q, ok := c.queuedAt[k]; ok && t.IsZero() {
+		if q, ok := c.queuedAt[k]; ok && (t.t.IsZero() || (q.exact && !t.exact)) {
 			t = q
 		}
 		if done {
@@ -411,7 +478,7 @@ func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time 
 		}
 	}
 	if !b.QueueTime.IsZero() {
-		return b.QueueTime
+		return queuedTime{t: b.QueueTime, exact: true}
 	}
 	return t
 }
@@ -419,20 +486,29 @@ func (c *Controller) queueTime(b *scaleset.JobMessageBase, done bool) time.Time 
 func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 	queued := c.queueTime(&j.JobMessageBase, false) // takes c.mu itself, so before locking
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	job := &Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Queued: queued, Assigned: j.RunnerAssignTime, URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
+		Runner: j.RunnerName, Queued: queued.t, QueuedExact: queued.exact, Assigned: j.RunnerAssignTime,
+		URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
+	if job.Assigned.IsZero() {
+		job.Assigned = time.Now()
+	}
 	if r, ok := c.runners[j.RunnerName]; ok {
 		r.Job = job
 	}
+	c.touchLocked()
+	c.mu.Unlock()
 	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", nonNeg(job.Assigned.Sub(job.Queued)).Round(time.Second))
+	c.event(Event{Runner: j.RunnerName, URL: job.URL, Text: job.Repo + " · " + job.Name + " started on " + j.RunnerName})
 }
 
 func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted) {
+	queued := c.queueTime(&j.JobMessageBase, true)
 	job := Job{Repo: j.OwnerName + "/" + j.RepositoryName, Workflow: workflowName(j.JobWorkflowRef), Name: j.JobDisplayName,
-		Runner: j.RunnerName, Result: j.Result, Queued: c.queueTime(&j.JobMessageBase, true), Assigned: j.RunnerAssignTime, Finished: j.FinishTime,
+		Runner: j.RunnerName, Result: j.Result, Queued: queued.t, QueuedExact: queued.exact, Assigned: j.RunnerAssignTime, Finished: j.FinishTime,
 		URL: c.jobURL(j.OwnerName, j.RepositoryName, j.WorkflowRunID)}
-	c.recordJob(job)
+	if job.Finished.IsZero() {
+		job.Finished = time.Now()
+	}
 	c.mu.Lock()
 	r, ok := c.runners[j.RunnerName]
 	var containerID string
@@ -440,10 +516,24 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 		containerID = r.ContainerID
 		r.Finishing = time.Now()
 		c.slotFreed = r.Finishing
+		if job.Assigned.IsZero() && r.Job != nil {
+			job.Assigned = r.Job.Assigned
+		}
 	}
+	c.recordJobLocked(job) // with the runner change, so no snapshot shows the job both running and done
+	c.touchLocked()
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
 		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
+	ran := ""
+	if !job.Assigned.IsZero() {
+		ran = " in " + nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second).String()
+	}
+	result := job.Result
+	if result == "" {
+		result = "finished (result unknown)"
+	}
+	c.event(Event{Runner: j.RunnerName, Result: job.Result, URL: job.URL, Text: job.Repo + " · " + job.Name + " " + result + ran})
 	if ok {
 		// In the background, so other messages aren't held up while the runner shuts down.
 		go c.retire(context.WithoutCancel(ctx), j.RunnerName, containerID)
@@ -463,14 +553,17 @@ func (c *Controller) retire(ctx context.Context, name, containerID string) {
 	if containerID != "" {
 		if !c.docker.WaitExit(ctx, containerID, retireGrace) {
 			c.log.Warn("runner did not exit after its job; removing it by force", "runner", name)
+			c.event(Event{Level: "warn", Runner: name, Text: "runner " + name + " did not exit after its job; removing it by force"})
 		}
 		if err := c.docker.Remove(ctx, containerID); err != nil {
 			c.log.Warn("remove runner container; will retry", "runner", name, "error", err)
+			c.event(Event{Level: "warn", Runner: name, Text: "removing runner " + name + " failed (will retry): " + err.Error()})
 			return
 		}
 	}
 	c.mu.Lock()
 	delete(c.runners, name)
+	c.touchLocked()
 	c.mu.Unlock()
 }
 
@@ -540,6 +633,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			continue
 		}
 		c.log.Info("removing runner", "runner", ct.RunnerName, "reason", reason)
+		c.event(Event{Level: "warn", Runner: ct.RunnerName, Text: "removing runner " + ct.RunnerName + ": " + reason})
 		if err := c.docker.Remove(ctx, ct.ID); err != nil {
 			c.log.Error("remove runner container", "runner", ct.RunnerName, "error", err)
 			continue
@@ -551,19 +645,28 @@ func (c *Controller) reap(ctx context.Context) error {
 		c.mu.Lock()
 		delete(c.runners, ct.RunnerName)
 		c.slotFreed = time.Now()
+		c.touchLocked()
 		c.mu.Unlock()
 	}
 	// Tracked runners whose container disappeared (removed by hand, Docker restart, ...).
 	c.mu.Lock()
 	now := time.Now()
+	var gone []string
 	for name, r := range c.runners {
 		if !seen[name] && containerGone(r, now) {
 			c.log.Warn("runner container is gone", "runner", name)
 			delete(c.runners, name)
 			c.slotFreed = now
+			gone = append(gone, name)
 		}
 	}
+	if len(gone) > 0 {
+		c.touchLocked()
+	}
 	c.mu.Unlock()
+	for _, name := range gone {
+		c.event(Event{Level: "warn", Runner: name, Text: "runner " + name + "'s container disappeared; no longer tracked"})
+	}
 	return nil
 }
 
@@ -588,10 +691,17 @@ func (c *Controller) adoptRunners(ctx context.Context) error {
 	}
 	for _, ct := range list {
 		if ct.State == "running" {
+			busy := c.docker.RunnerBusy(ctx, ct.ID)
 			c.mu.Lock()
-			c.runners[ct.RunnerName] = &Runner{Name: ct.RunnerName, ContainerID: ct.ID, Started: ct.Created, Adopted: true}
+			c.runners[ct.RunnerName] = &Runner{Name: ct.RunnerName, ContainerID: ct.ID, Started: ct.Created, Adopted: true, AdoptedBusy: busy}
+			c.touchLocked()
 			c.mu.Unlock()
-			c.log.Info("adopted runner from an earlier run", "runner", ct.RunnerName)
+			c.log.Info("adopted runner from an earlier run", "runner", ct.RunnerName, "busy", busy)
+			state := "waiting for a job"
+			if busy {
+				state = "running a job"
+			}
+			c.event(Event{Runner: ct.RunnerName, Text: "took over runner " + ct.RunnerName + " from before the restart (" + state + ")"})
 			continue
 		}
 		c.log.Info("removing stopped runner from an earlier run", "runner", ct.RunnerName, "state", ct.State)
@@ -638,6 +748,7 @@ func (c *Controller) Snapshot() Status {
 	}
 	slices.SortFunc(s.Runners, func(a, b Runner) int { return a.Started.Compare(b.Started) })
 	s.Jobs = slices.Clone(c.jobs)
+	s.Events = slices.Clone(c.events)
 	s.Safeguards = c.safe
 	s.Update = c.update
 	s.Safeguards.Queued = slices.Clone(c.safe.Queued)
@@ -647,6 +758,7 @@ func (c *Controller) Snapshot() Status {
 func (c *Controller) setPhase(phase, problem string) {
 	c.mu.Lock()
 	c.status.Phase, c.status.Problem = phase, problem
+	c.touchLocked()
 	c.mu.Unlock()
 }
 
