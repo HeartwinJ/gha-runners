@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/actions/scaleset/listener"
 )
@@ -61,8 +63,10 @@ func (c *Controller) SetPaused(paused bool) error {
 	c.mu.Unlock()
 	if paused {
 		c.log.Info("paused: taking no new jobs")
+		c.warn("paused from the web UI: no new jobs are taken; running jobs finish")
 	} else {
 		c.log.Info("resumed: taking jobs")
+		c.info("resumed from the web UI: taking jobs")
 	}
 	return err
 }
@@ -75,8 +79,14 @@ func (c *Controller) SetMaxRunners(n int) error {
 	c.mu.Lock()
 	c.settings.MaxRunners = n
 	err := c.applySettingsLocked()
+	limit := c.status.Capacity.Limit
 	c.mu.Unlock()
 	c.log.Info("max runners changed", "max_runners", n)
+	if n == 0 {
+		c.info(fmt.Sprintf("max runners reset to the default (%d) from the web UI", limit))
+	} else {
+		c.info(fmt.Sprintf("max runners set to %d from the web UI", n))
+	}
 	return err
 }
 
@@ -85,9 +95,20 @@ func (c *Controller) applySettingsLocked() error {
 	if c.listener != nil {
 		c.listener.SetMaxRunners(c.maxRunnersLocked())
 	}
-	c.status.MaxRunners, c.status.Paused = c.maxRunnersLocked(), c.settings.Paused
+	c.syncSettingsLocked()
 	b, _ := json.Marshal(c.settings)
 	return os.WriteFile(filepath.Join(c.cfg.StateDir, settingsFile), b, 0o644)
+}
+
+// syncSettingsLocked copies the settings into the status. Caller holds c.mu.
+func (c *Controller) syncSettingsLocked() {
+	c.status.MaxRunners, c.status.Paused = c.maxRunnersLocked(), c.settings.Paused
+	limit := c.cfg.MaxRunners
+	if c.settings.MaxRunners > 0 {
+		limit = c.settings.MaxRunners
+	}
+	c.status.Capacity = Capacity{Limit: limit, Default: c.cfg.MaxRunners, Override: c.settings.MaxRunners > 0, Max: MaxRunnersLimit}
+	c.touchLocked()
 }
 
 func (c *Controller) setListener(l *listener.Listener) {
@@ -115,19 +136,23 @@ func (c *Controller) loadHistory() {
 	if len(jobs) > keepHistory {
 		jobs = jobs[len(jobs)-keepHistory:]
 	}
-	for i, k := 0, len(jobs)-1; i < k; i, k = i+1, k-1 {
-		jobs[i], jobs[k] = jobs[k], jobs[i]
-	}
-	c.mu.Lock()
-	c.jobs = jobs
-	c.mu.Unlock()
-}
-
-// recordJob appends a finished job to the history file, compacting it now and then.
-func (c *Controller) recordJob(j Job) {
-	path := filepath.Join(c.cfg.StateDir, historyFile)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for i := range jobs { // oldest first, so sequence numbers grow with time
+		c.jobSeq++
+		jobs[i].Seq = c.jobSeq
+	}
+	slices.Reverse(jobs)
+	c.jobs = jobs
+	c.touchLocked()
+}
+
+// recordJobLocked adds a finished job to the history and its file, compacting the file now and
+// then. Caller holds c.mu.
+func (c *Controller) recordJobLocked(j Job) {
+	path := filepath.Join(c.cfg.StateDir, historyFile)
+	c.jobSeq++
+	j.Seq = c.jobSeq
 	c.jobs = append([]Job{j}, c.jobs...)
 	if len(c.jobs) > keepHistory {
 		c.jobs = c.jobs[:keepHistory]
@@ -175,8 +200,8 @@ func (c *Controller) githubHost() string {
 	return u
 }
 
-// RunnerLogs returns the end of a tracked runner's container output.
-func (c *Controller) RunnerLogs(ctx context.Context, name string) (string, error) {
+// FollowRunnerLogs streams a tracked runner's container output (see runners.Docker.FollowLogs).
+func (c *Controller) FollowRunnerLogs(ctx context.Context, name string, tail int) (io.ReadCloser, error) {
 	c.mu.Lock()
 	r, ok := c.runners[name]
 	id := ""
@@ -185,9 +210,9 @@ func (c *Controller) RunnerLogs(ctx context.Context, name string) (string, error
 	}
 	c.mu.Unlock()
 	if id == "" {
-		return "", fmt.Errorf("no running runner named %q", name)
+		return nil, fmt.Errorf("no runner named %s is running (it may have finished; see the job history)", name)
 	}
-	return c.docker.TailLogs(ctx, id, 500)
+	return c.docker.FollowLogs(ctx, id, tail)
 }
 
 // Software returns the active runner image's software list (cached per image).

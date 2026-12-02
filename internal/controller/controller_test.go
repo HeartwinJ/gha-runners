@@ -113,7 +113,7 @@ func TestSlotFreeLongEnough(t *testing.T) {
 }
 
 func TestQueueTime(t *testing.T) {
-	c := &Controller{queuedAt: map[string]time.Time{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	c := &Controller{queuedAt: map[string]queuedTime{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	avail := func(job string, req int64) *scaleset.JobMessageBase {
 		return &scaleset.JobMessageBase{JobID: job, RunnerRequestID: req}
@@ -124,32 +124,32 @@ func TestQueueTime(t *testing.T) {
 	c.noteQueued(avail("a", 1), t0)
 	c.noteQueued(avail("b", 2), t0.Add(time.Minute))
 	c.noteQueued(later("a"), time.Time{}) // JobStarted doesn't move the queue time
-	if got := c.queueTime(later("a"), false); !got.Equal(t0) {
+	if got := c.queueTime(later("a"), false).t; !got.Equal(t0) {
 		t.Fatalf("job a at start = %v, want %v", got, t0)
 	}
-	if got := c.queueTime(later("b"), true); !got.Equal(t0.Add(time.Minute)) {
+	if got := c.queueTime(later("b"), true).t; !got.Equal(t0.Add(time.Minute)) {
 		t.Fatalf("job b at completion = %v, want %v", got, t0.Add(time.Minute))
 	}
-	if got := c.queueTime(later("a"), true); !got.Equal(t0) {
+	if got := c.queueTime(later("a"), true).t; !got.Equal(t0) {
 		t.Fatalf("job a at completion = %v, want %v", got, t0)
 	}
 	// Messages without any ID never share an entry (the bug: every job got the previous one's time).
 	c.noteQueued(&scaleset.JobMessageBase{}, t0)
-	if got := c.queueTime(&scaleset.JobMessageBase{}, true); !got.IsZero() {
+	if got := c.queueTime(&scaleset.JobMessageBase{}, true).t; !got.IsZero() {
 		t.Fatalf("job without IDs got queue time %v", got)
 	}
 	// A job first seen at JobStarted (e.g. queued before a restart) gets no made-up queue time.
 	c.noteQueued(later("c"), time.Time{})
-	if got := c.queueTime(later("c"), true); !got.IsZero() {
+	if got := c.queueTime(later("c"), true).t; !got.IsZero() {
 		t.Fatalf("job first seen at start got queue time %v", got)
 	}
 	// The scale-set assign time is the fallback; a queue time in the message wins.
 	c.noteQueued(&scaleset.JobMessageBase{JobID: "d", ScaleSetAssignTime: t0}, t0.Add(time.Hour))
-	if got := c.queueTime(later("d"), true); !got.Equal(t0) {
+	if got := c.queueTime(later("d"), true).t; !got.Equal(t0) {
 		t.Fatalf("fallback to scale-set assign time = %v, want %v", got, t0)
 	}
 	q := t0.Add(-time.Minute)
-	if got := c.queueTime(&scaleset.JobMessageBase{JobID: "e", QueueTime: q}, true); !got.Equal(q) {
+	if got := c.queueTime(&scaleset.JobMessageBase{JobID: "e", QueueTime: q}, true).t; !got.Equal(q) {
 		t.Fatalf("queue time from the message = %v, want %v", got, q)
 	}
 	if len(c.queuedAt) != 2 { // a's and b's request-ID aliases, dropped later by the 24 h pruning

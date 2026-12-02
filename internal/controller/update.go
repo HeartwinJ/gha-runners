@@ -15,7 +15,13 @@ type UpdateStatus struct {
 	RunnerVersion string // actions/runner version of the active image
 	Latest        string // newest release seen at the last check
 	CheckedAt     time.Time
-	Result        string // outcome of the last check or update
+	Result        string       // outcome of the last check or update
+	Pending       bool         // a rebuild was requested and has not started yet
+	Stage         string       // what the update loop is doing now ("" = idle)
+	StageSince    time.Time    //
+	Failure       string       // the last rebuild failed (cleared by a successful one)
+	FailureAt     time.Time    //
+	FailedTest    *SelfTestRun // the failed self-test of that rebuild, if it got that far
 }
 
 const activeImageFile = "active-image"
@@ -41,6 +47,7 @@ func (c *Controller) loadActiveImage(ctx context.Context) {
 	c.image = img
 	c.status.Image = img
 	c.update.Enabled, c.update.RunnerVersion = c.cfg.AutoUpdate, ver
+	c.touchLocked()
 	c.mu.Unlock()
 }
 
@@ -76,6 +83,9 @@ func (c *Controller) updateLoop(ctx context.Context) {
 			return
 		case <-t.C:
 		case <-c.rebuildNow:
+			c.mu.Lock()
+			c.update.Pending = false
+			c.mu.Unlock()
 			c.checkUpdate(ctx, true)
 		}
 	}
@@ -89,6 +99,11 @@ func (c *Controller) RequestRebuild() bool {
 	}
 	select {
 	case c.rebuildNow <- struct{}{}:
+		c.mu.Lock()
+		c.update.Pending = len(c.rebuildNow) > 0 // the update loop may already have taken it
+		c.touchLocked()
+		c.mu.Unlock()
+		c.info("runner image rebuild requested from the web UI")
 		return true
 	default:
 		return false
@@ -96,6 +111,7 @@ func (c *Controller) RequestRebuild() bool {
 }
 
 func (c *Controller) checkUpdate(ctx context.Context, force bool) {
+	c.setStage("checking for a new actions/runner release")
 	latest, err := c.rest.LatestRunnerVersion(ctx)
 	c.mu.Lock()
 	c.update.CheckedAt = time.Now()
@@ -106,9 +122,12 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 		c.update.Latest = latest
 		c.update.Result = "up to date"
 	}
+	c.update.Stage, c.update.StageSince = "", time.Time{}
+	c.touchLocked()
 	c.mu.Unlock()
 	if err != nil {
 		c.log.Warn("runner release check failed", "error", err)
+		c.warn("checking for a new actions/runner release failed: " + err.Error())
 		return
 	}
 	if !force && current != "" && newerOrEqual(current, latest) {
@@ -118,28 +137,30 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	// A unique tag per build: never retag the image running runners use.
 	tag := imageRepo(old) + ":" + latest + "-" + time.Now().UTC().Format("20060102-1504")
 	if force && newerOrEqual(current, latest) {
-		c.alert("rebuilding the runner image for OS package updates: " + tag)
+		c.alert("info", "rebuilding the runner image for OS package updates: "+tag)
 	} else {
-		c.alert("actions/runner " + latest + " released (runners have " + orUnknown(current) + "); building " + tag)
+		c.alert("info", "actions/runner "+latest+" released (runners have "+orUnknown(current)+"); building "+tag)
 	}
-	c.setUpdateResult("building " + tag)
+	c.setStage("building " + tag)
 	if out, err := c.docker.BuildRunnerImage(ctx, latest, tag); err != nil {
 		c.log.Error("runner image build", "output", lastLines(out, 30))
-		c.alert("runner image " + tag + " failed to build; runners stay on " + old + ": " + err.Error())
-		c.setUpdateResult("build failed: " + err.Error())
+		c.alert("error", "runner image "+tag+" failed to build; runners stay on "+old+": "+err.Error())
+		c.finishUpdate("build of "+tag+" failed: "+err.Error(), nil, true)
 		return
 	}
-	c.setUpdateResult("self-testing " + tag)
+	c.setStage("self-testing " + tag)
 	res, err := c.docker.SelfTest(ctx, tag)
+	run := &SelfTestRun{Image: tag, At: time.Now(), SelfTestResult: res}
 	if err != nil || res.Failures != 0 {
 		msg := "self-test failed"
 		if err != nil {
+			run.Error = err.Error()
 			msg += ": " + err.Error()
 		} else {
 			msg += ": " + strconv.Itoa(res.Failures) + " failure(s)"
 		}
-		c.alert("runner image " + tag + " " + msg + "; runners stay on " + old)
-		c.setUpdateResult(tag + " " + msg)
+		c.alert("error", "runner image "+tag+" "+msg+"; runners stay on "+old)
+		c.finishUpdate(tag+" "+msg, run, true)
 		_ = c.docker.RemoveImage(context.WithoutCancel(ctx), tag)
 		return
 	}
@@ -149,10 +170,11 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	c.mu.Lock()
 	c.image = tag
 	c.status.Image = tag
+	c.status.SelfTest = run
 	c.update.RunnerVersion = latest
-	c.update.Result = "updated to " + latest
 	c.mu.Unlock()
-	c.alert("runners now use " + tag + " (actions/runner " + latest + ", self-test passed)")
+	c.finishUpdate("updated to "+latest, nil, false)
+	c.alert("info", "runners now use "+tag+" (actions/runner "+latest+", self-test passed)")
 	// Drop the previous auto-built image (never the configured one); fails harmlessly while in use.
 	if old != c.cfg.Image && old != tag {
 		if err := c.docker.RemoveImage(context.WithoutCancel(ctx), old); err != nil {
@@ -161,9 +183,26 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	}
 }
 
-func (c *Controller) setUpdateResult(s string) {
+// setStage records what the update loop is doing now.
+func (c *Controller) setStage(s string) {
 	c.mu.Lock()
-	c.update.Result = s
+	c.update.Stage, c.update.StageSince = s, time.Now()
+	c.touchLocked()
+	c.mu.Unlock()
+}
+
+// finishUpdate records the outcome of a rebuild. A failure is kept (with its self-test, if any)
+// until a later rebuild succeeds.
+func (c *Controller) finishUpdate(result string, failedTest *SelfTestRun, failed bool) {
+	c.mu.Lock()
+	c.update.Result = result
+	c.update.Stage, c.update.StageSince = "", time.Time{}
+	if failed {
+		c.update.Failure, c.update.FailureAt, c.update.FailedTest = result, time.Now(), failedTest
+	} else {
+		c.update.Failure, c.update.FailureAt, c.update.FailedTest = "", time.Time{}, nil
+	}
+	c.touchLocked()
 	c.mu.Unlock()
 }
 

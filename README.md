@@ -49,12 +49,16 @@ and IO priority than the host's other services.
 - **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
   their runners on start). No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
-- **Web UI:** sign in with the instance password to see runners, queued and recent jobs (with
-  links to GitHub), 24-hour pickup/run times and success rate, free disk, the runner version and
-  self-test result, refreshing live; light and dark themes; pause/resume taking jobs,
-  change the runner limit, rebuild the image, view a runner's log, and browse the image's software
-  list. Job history (last 1000) and settings survive restarts. Optionally published through a
-  Cloudflare Tunnel. Alerts also go to the log and, optionally, a Slack/Discord-style webhook.
+- **Web UI:** sign in with the instance password for one live page: overall health with every reason
+  it isn't plainly healthy, runners and waiting jobs with running times, job history with links to
+  GitHub, 24-hour pickup/run times and success rate, free disk, the runner image (version, self-test,
+  rebuild progress) and an activity log of what the controller did and why. The controller pushes
+  each change as it happens (Server-Sent Events) and the whole page is drawn from that one state, so
+  its parts always agree; every figure that comes from a periodic check shows how old it is. Pause or
+  resume taking jobs, change the runner limit, rebuild the image, follow a runner's output live and
+  browse the image's software list. Light and dark themes. Job history (last 1000), the activity log
+  and settings survive restarts. Optionally published through a Cloudflare Tunnel. Alerts also go to
+  the activity log, the controller log and, optionally, a Slack/Discord-style webhook.
 
 ## Requirements
 
@@ -144,11 +148,14 @@ container's environment (from the stack's `.env` or your deployment tool), then
 
 ## Changing the web UI
 
-The pages are Go templates (`internal/web/templates.go`) styled with Tailwind CSS and daisyUI, with
-htmx for live refresh and Lucide icons. The built CSS, scripts, font and icon set are committed in
-`internal/web/static` and `internal/web/icons_gen.go`, so building the controller needs only Go.
-After changing the templates, `internal/web/ui/app.css` or the icon list in `internal/web/ui/build.mjs`,
-rebuild them with Node: `cd internal/web/ui && npm ci && npm run build` (CI checks they are current).
+The UI is one page, `internal/web/static/app.js`: Preact with htm (tagged templates, so no JSX and
+no bundler), drawn from the state stream at `/events`. The server derives everything the page shows
+in `internal/web/view.go`; the stream is in `internal/web/live.go`. The login page and the page shell
+are Go templates (`internal/web/templates.go`). Styling is Tailwind CSS with daisyUI, icons are
+Lucide. The built CSS, Preact, font and icon set are committed in `internal/web/static` and
+`internal/web/icons_gen.go`, so building the controller needs only Go. After changing `app.js`, the
+templates, `internal/web/ui/app.css` or the icon list in `internal/web/ui/build.mjs`, rebuild them
+with Node: `cd internal/web/ui && npm ci && npm run build` (CI checks they are current).
 
 ## Known limitations
 

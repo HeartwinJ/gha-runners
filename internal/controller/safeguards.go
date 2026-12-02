@@ -17,11 +17,12 @@ type Safeguards struct {
 	DiskFree    int64              // bytes free on the filesystem holding Docker's data (-1 = unknown)
 	MinFreeDisk int64              // runners don't start below this
 	DiskLow     bool               // true while below MinFreeDisk
+	DiskAt      time.Time          // when DiskFree was measured
 	Queued      []github.QueuedJob // matching jobs waiting for a runner (from the last check)
 	StuckAfter  time.Duration      // a queued job older than this is "stuck"
 	Stuck       int                // how many of Queued are stuck
-	CheckedAt   time.Time
-	CheckError  string
+	CheckedAt   time.Time          // when Queued was listed (the last successful check)
+	CheckError  string             // the last check failed
 }
 
 // updateDisk refreshes the free-disk figure and raises or clears the low-disk state.
@@ -35,18 +36,47 @@ func (c *Controller) updateDisk() {
 	wasLow := c.safe.DiskLow
 	c.safe.DiskFree, c.safe.MinFreeDisk = free, c.cfg.MinFreeDisk
 	c.safe.DiskLow = free >= 0 && free < c.cfg.MinFreeDisk
+	c.safe.DiskAt = time.Now()
 	nowLow := c.safe.DiskLow
+	c.touchLocked()
 	c.mu.Unlock()
 	switch {
 	case nowLow && !wasLow:
-		c.alert(fmt.Sprintf("disk low: %s free, below the %s minimum; no new runners start until space is freed (jobs wait in the queue)",
+		c.alert("error", fmt.Sprintf("disk low: %s free, below the %s minimum; no new runners start until space is freed (jobs wait in the queue)",
 			gib(free), gib(c.cfg.MinFreeDisk)))
 	case !nowLow && wasLow:
-		c.alert(fmt.Sprintf("disk ok again: %s free; runners start again", gib(free)))
+		c.alert("info", fmt.Sprintf("disk ok again: %s free; runners start again", gib(free)))
 	}
 }
 
 // diskLow reports whether new runners must not start.
+// diskEvery is how often free disk space is measured (cheap: one statfs).
+const diskEvery = 15 * time.Second
+
+func (c *Controller) diskLoop(ctx context.Context) {
+	t := time.NewTicker(diskEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c.updateDisk()
+		}
+	}
+}
+
+// queueRecheckMin limits early queue checks (each costs a few GitHub API calls per repository).
+const queueRecheckMin = 30 * time.Second
+
+// requestQueueCheck asks watchQueue to look at the queue soon (a job appeared, started or finished).
+func (c *Controller) requestQueueCheck() {
+	select {
+	case c.queueRecheck <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Controller) diskLow() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -103,13 +133,13 @@ func (c *Controller) watchQueue(ctx context.Context) {
 			stuck++
 			if slotFree && !paused && !alerted[j.ID] {
 				alerted[j.ID] = true
-				c.alert(fmt.Sprintf("job waiting %s for a runner although a runner slot is free: %s · %s · %s %s",
+				c.alert("warn", fmt.Sprintf("job waiting %s for a runner although a runner slot is free: %s · %s · %s %s",
 					waited.Round(time.Minute), j.Repo, j.Workflow, j.Name, j.URL))
 			}
 		}
 		if stuck > 0 && atCapacity && time.Since(lastBusySummary) >= busySummaryEvery {
 			lastBusySummary = time.Now()
-			c.alert(fmt.Sprintf("capacity: %d job(s) waiting, the longest for %s; all %d runners busy",
+			c.alert("warn", fmt.Sprintf("capacity: %d job(s) waiting, the longest for %s; all %d runners busy",
 				len(jobs), longest.Round(time.Minute), maxRunners))
 		}
 		for id := range alerted {
@@ -118,26 +148,47 @@ func (c *Controller) watchQueue(ctx context.Context) {
 			}
 		}
 		c.mu.Lock()
-		c.safe.Queued, c.safe.Stuck, c.safe.StuckAfter, c.safe.CheckedAt = jobs, stuck, c.cfg.StuckAfter, time.Now()
+		hadError := c.safe.CheckError != ""
+		if err == nil { // on failure, keep the last list; CheckedAt says how old it is
+			c.safe.Queued, c.safe.Stuck, c.safe.CheckedAt = jobs, stuck, time.Now()
+		}
+		c.safe.StuckAfter = c.cfg.StuckAfter
 		c.safe.CheckError = ""
 		if err != nil {
 			c.safe.CheckError = err.Error()
 		}
+		c.touchLocked()
 		c.mu.Unlock()
 		if err != nil {
 			c.log.Warn("queued-job check failed", "error", err)
+			if !hadError {
+				c.warn("checking GitHub's job queue failed (the waiting list may be out of date): " + err.Error())
+			}
+		} else if hadError {
+			c.info("checking GitHub's job queue works again")
 		}
+		checked := time.Now()
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-c.queueRecheck:
+			if d := queueRecheckMin - time.Since(checked); d > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(d):
+				}
+			}
 		}
 	}
 }
 
-// alert logs a warning and, if configured, posts it to the webhook (Slack- and Discord-compatible).
-func (c *Controller) alert(msg string) {
+// alert logs a warning, adds it to the activity log at level (info, warn, error) and, if
+// configured, posts it to the webhook (Slack- and Discord-compatible).
+func (c *Controller) alert(level, msg string) {
 	c.log.Warn("ALERT " + msg)
+	c.event(Event{Level: level, Text: msg})
 	if c.cfg.AlertWebhook == "" {
 		return
 	}

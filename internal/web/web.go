@@ -1,5 +1,5 @@
-// Package web serves the web UI (login, dashboard with controls, job history, runner logs, image
-// software list), a small JSON API, and an unauthenticated health check.
+// Package web serves the web UI, a small JSON API, and an unauthenticated health check. The UI is
+// one page (internal/web/static/app.js) fed by a Server-Sent Events stream of the controller state.
 package web
 
 import (
@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,9 +44,12 @@ type server struct {
 //	/healthz        200 while the controller works (no auth; for the container health check)
 //	/static/...     CSS, JS, font, icon (no auth)
 //	/login          sign in with the instance password (session cookie)
-//	/, /history, /software, /runners/{name}/logs   pages (session)
-//	/control/...    POST forms: pause, resume, max runners, rebuild (session + same-origin check)
-//	/api/status     JSON (session, or HTTP basic auth with the password)
+//	/, /image, /runners/{name}/logs   the app (session)
+//	/events         live state stream (SSE; session)
+//	/events/runners/{name}/logs       live runner output (SSE; session)
+//	/control/...    POST: pause, resume, max runners, rebuild; JSON reply (session + same-origin check)
+//	/api/software   JSON software list of the runner image (session)
+//	/api/status, /api/jobs   JSON (session, or HTTP basic auth with the password)
 //	/api/rebuild    POST (basic auth + X-GHA-Runners header, or session)
 func Handler(c *controller.Controller, password string, log *slog.Logger) http.Handler {
 	key := make([]byte, 32)
@@ -62,12 +64,18 @@ func Handler(c *controller.Controller, password string, log *slog.Logger) http.H
 	mux.HandleFunc("GET /login", s.loginPage)
 	mux.HandleFunc("POST /login", s.login)
 	mux.HandleFunc("POST /logout", s.page(s.logout))
-	mux.HandleFunc("GET /{$}", s.page(s.dashboard))
-	mux.HandleFunc("GET /history", s.page(s.history))
-	mux.HandleFunc("GET /software", s.page(s.softwarePage))
-	mux.HandleFunc("GET /runners/{name}/logs", s.page(s.runnerLogs))
+	mux.HandleFunc("GET /{$}", s.page(s.app))
+	mux.HandleFunc("GET /image", s.page(s.app))
+	mux.HandleFunc("GET /runners/{name}/logs", s.page(s.app))
+	mux.HandleFunc("GET /history", s.page(redirect("/")))
+	mux.HandleFunc("GET /software", s.page(redirect("/image")))
+	mux.HandleFunc("GET /events", s.live(s.events))
+	mux.HandleFunc("GET /events/runners/{name}/logs", s.live(s.runnerLogs))
+	mux.HandleFunc("GET /api/session", s.live(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("GET /api/software", s.live(s.apiSoftware))
 	mux.HandleFunc("POST /control/{action}", s.page(s.control))
 	mux.HandleFunc("GET /api/status", s.api(s.apiStatus))
+	mux.HandleFunc("GET /api/jobs", s.api(s.apiJobs))
 	mux.HandleFunc("POST /api/rebuild", s.api(s.apiRebuild))
 	return securityHeaders(mux)
 }
@@ -97,16 +105,21 @@ func (s *server) sign(exp int64) string {
 }
 
 func (s *server) sessionOK(r *http.Request) bool {
+	return !s.sessionExpiry(r).IsZero()
+}
+
+// sessionExpiry is when the request's session ends (zero if it has none or it is invalid).
+func (s *server) sessionExpiry(r *http.Request) time.Time {
 	ck, err := r.Cookie(cookieName)
 	if err != nil {
-		return false
+		return time.Time{}
 	}
 	expStr, _, ok := strings.Cut(ck.Value, ".")
 	exp, err := strconv.ParseInt(expStr, 10, 64)
-	if !ok || err != nil || time.Now().Unix() > exp {
-		return false
+	if !ok || err != nil || time.Now().Unix() > exp || !hmac.Equal([]byte(ck.Value), []byte(s.sign(exp))) {
+		return time.Time{}
 	}
-	return hmac.Equal([]byte(ck.Value), []byte(s.sign(exp)))
+	return time.Unix(exp, 0)
 }
 
 func secure(r *http.Request) bool {
@@ -164,10 +177,8 @@ func sameOrigin(r *http.Request) bool {
 func (s *server) page(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.sessionOK(r) {
-			if r.Header.Get("HX-Request") != "" {
-				// A live-refresh request after the session expired: send the whole page to the login.
-				w.Header().Set("HX-Redirect", "/login")
-				w.WriteHeader(http.StatusNoContent)
+			if r.Method == http.MethodPost {
+				http.Error(w, "signed out", http.StatusUnauthorized)
 				return
 			}
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -179,6 +190,22 @@ func (s *server) page(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// live wraps the app's streams and data requests: a session is required, else 401 (the app then
+// goes to the login page; a redirect would be followed silently by EventSource and fetch).
+func (s *server) live(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.sessionOK(r) {
+			http.Error(w, "signed out", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func redirect(to string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, to, http.StatusMovedPermanently) }
 }
 
 // api wraps the JSON API: a session, or HTTP basic auth (any user name, the instance password).
@@ -259,111 +286,32 @@ func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(st.Phase + "\n"))
 }
 
-func (s *server) dashboard(w http.ResponseWriter, r *http.Request) {
-	s.render(w, "dashboard", dashboardData(s.c.Snapshot(), r.URL.Query().Get("msg"), time.Now()))
+// app serves the page shell; app.js renders everything from the live stream.
+func (s *server) app(w http.ResponseWriter, r *http.Request) {
+	s.render(w, "app", nil)
 }
 
-func dashboardData(st controller.Status, msg string, now time.Time) map[string]any {
-	busy := 0
-	for _, rn := range st.Runners {
-		if rn.Job != nil && rn.Finishing.IsZero() {
-			busy++
-		}
-	}
-	recent := st.Jobs
-	if len(recent) > 15 {
-		recent = recent[:15]
-	}
-	return map[string]any{"S": st, "Msg": msg, "Limit": controller.MaxRunnersLimit, "Busy": busy, "Recent": recent,
-		"Day": summarize(st.Jobs, now.Add(-24*time.Hour)), "Uptime": now.Sub(st.Since)}
-}
-
-// daySummary describes the jobs finished since a point in time.
-type daySummary struct {
-	Total, OK, Failed, SuccessPct, QueueN, RunnerMinutes int
-	MedianQueue, MedianRun                               time.Duration
-}
-
-func summarize(jobs []controller.Job, since time.Time) daySummary {
-	var d daySummary
-	var queue, run []time.Duration
-	var total time.Duration
-	for _, j := range jobs {
-		if j.Finished.Before(since) {
-			continue
-		}
-		d.Total++
-		switch j.Result {
-		case "succeeded":
-			d.OK++
-		case "canceled", "skipped":
-		default:
-			d.Failed++
-		}
-		if !j.Queued.IsZero() && !j.Assigned.IsZero() {
-			queue = append(queue, max(j.Assigned.Sub(j.Queued), 0))
-		}
-		if !j.Assigned.IsZero() {
-			r := max(j.Finished.Sub(j.Assigned), 0)
-			run = append(run, r)
-			total += r
-		}
-	}
-	if d.Total > 0 {
-		d.SuccessPct = d.OK * 100 / d.Total
-	}
-	d.QueueN = len(queue)
-	d.MedianQueue, d.MedianRun = median(queue), median(run)
-	d.RunnerMinutes = int(total.Minutes() + 0.5)
-	return d
-}
-
-func median(ds []time.Duration) time.Duration {
-	if len(ds) == 0 {
-		return 0
-	}
-	slices.Sort(ds)
-	if len(ds)%2 == 1 {
-		return ds[len(ds)/2]
-	}
-	return (ds[len(ds)/2-1] + ds[len(ds)/2]) / 2
-}
-
-func (s *server) history(w http.ResponseWriter, r *http.Request) {
-	st := s.c.Snapshot()
-	var ok, failed, canceled int
-	for _, j := range st.Jobs {
-		switch j.Result {
-		case "succeeded":
-			ok++
-		case "canceled", "skipped":
-			canceled++
-		default:
-			failed++
-		}
-	}
-	s.render(w, "history", map[string]any{"Jobs": st.Jobs, "OK": ok, "Failed": failed, "Canceled": canceled})
-}
-
-func (s *server) softwarePage(w http.ResponseWriter, r *http.Request) {
+func (s *server) apiSoftware(w http.ResponseWriter, r *http.Request) {
 	image, list, err := s.c.Software(r.Context())
-	data := map[string]any{"Image": image, "Rows": markdownTable(list)}
+	out := map[string]any{"image": image, "rows": markdownTable(list), "error": ""}
 	if err != nil {
-		data["Error"] = err.Error()
+		out["error"] = err.Error()
 	}
-	s.render(w, "software", data)
+	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *server) runnerLogs(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	out, err := s.c.RunnerLogs(r.Context(), name)
-	data := map[string]any{"Name": name, "Logs": out}
-	if err != nil {
-		data["Error"] = err.Error()
-	}
-	s.render(w, "logs", data)
+func (s *server) apiJobs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.c.Snapshot().Jobs)
 }
 
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// control changes a setting and replies {"ok", "message"}; the new state arrives on the stream.
 func (s *server) control(w http.ResponseWriter, r *http.Request) {
 	var err error
 	msg := ""
@@ -374,33 +322,43 @@ func (s *server) control(w http.ResponseWriter, r *http.Request) {
 		err, msg = s.c.SetPaused(false), "Resumed: taking jobs."
 	case "max":
 		n, perr := strconv.Atoi(r.PostFormValue("max"))
-		if perr != nil || n < 1 {
+		switch {
+		case perr != nil || n < 0:
 			err = errBadMax
-		} else {
+		case n == 0:
+			err, msg = s.c.SetMaxRunners(0), "Max runners reset to the default."
+		default:
 			err, msg = s.c.SetMaxRunners(n), "Max runners set to "+strconv.Itoa(n)+"."
 		}
 	case "rebuild":
 		if s.c.RequestRebuild() {
 			msg = "Rebuild requested: the new image is self-tested before runners use it."
 		} else {
-			msg = "Rebuild not started: auto-update is off or a rebuild is already pending."
+			err = errNoRebuild
 		}
 	default:
 		http.NotFound(w, r)
 		return
 	}
 	if err != nil {
-		msg = "Failed: " + err.Error()
+		msg = err.Error()
 	}
 	s.log.Info("control", "action", r.PathValue("action"), "client", clientIP(r), "result", msg)
-	http.Redirect(w, r, "/?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+	code := http.StatusOK
+	if err != nil {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, map[string]any{"ok": err == nil, "message": msg})
 }
 
 type webError string
 
 func (e webError) Error() string { return string(e) }
 
-const errBadMax = webError("max runners must be a whole number of at least 1")
+const (
+	errBadMax    = webError("max runners must be a whole number (0 = the default)")
+	errNoRebuild = webError("rebuild not started: auto-update is off or a rebuild is already pending")
+)
 
 func (s *server) apiStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -409,7 +367,7 @@ func (s *server) apiStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) apiRebuild(w http.ResponseWriter, r *http.Request) {
 	if !s.c.RequestRebuild() {
-		http.Error(w, "auto-update is off or a rebuild is already pending", http.StatusConflict)
+		http.Error(w, errNoRebuild.Error(), http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)

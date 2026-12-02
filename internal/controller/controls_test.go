@@ -17,7 +17,7 @@ func testController(t *testing.T) *Controller {
 		cfg:      &config.Config{MaxRunners: 2, StateDir: t.TempDir(), GitHubURL: "https://github.com/acme"},
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		runners:  map[string]*Runner{},
-		queuedAt: map[string]time.Time{},
+		queuedAt: map[string]queuedTime{},
 	}
 }
 
@@ -54,13 +54,51 @@ func TestControlsPersist(t *testing.T) {
 func TestHistoryPersists(t *testing.T) {
 	c := testController(t)
 	for i := range 3 {
-		c.recordJob(Job{Name: string(rune('a' + i)), Finished: time.Unix(int64(i), 0)})
+		c.mu.Lock()
+		c.recordJobLocked(Job{Name: string(rune('a' + i)), Finished: time.Unix(int64(i), 0)})
+		c.mu.Unlock()
 	}
 	c2 := testController(t)
 	c2.cfg.StateDir = c.cfg.StateDir
 	c2.loadHistory()
 	if len(c2.jobs) != 3 || c2.jobs[0].Name != "c" || c2.jobs[2].Name != "a" {
 		t.Fatalf("history not restored newest-first: %+v", c2.jobs)
+	}
+	if c2.jobs[0].Seq != 3 || c2.jobs[2].Seq != 1 {
+		t.Fatalf("sequence numbers: %d..%d, want 3..1", c2.jobs[0].Seq, c2.jobs[2].Seq)
+	}
+}
+
+func TestEventsPersistAndNotify(t *testing.T) {
+	c := testController(t)
+	ch := c.Changed()
+	c.info("one")
+	select {
+	case <-ch:
+	default:
+		t.Fatal("an event did not signal a change")
+	}
+	c.warn("two")
+	c2 := testController(t)
+	c2.cfg.StateDir = c.cfg.StateDir
+	c2.loadEvents()
+	if len(c2.events) != 2 || c2.events[0].Text != "two" || c2.events[0].Level != "warn" || c2.events[0].Seq != 2 {
+		t.Fatalf("events not restored newest-first: %+v", c2.events)
+	}
+}
+
+func TestQueueTimeExactness(t *testing.T) {
+	c := testController(t)
+	at := time.Now().Add(-time.Minute)
+	// Heard of first without a queue time: an estimate. A later message with GitHub's time wins.
+	c.noteQueued(&scaleset.JobMessageBase{JobID: "1"}, at)
+	if q := c.queueTime(&scaleset.JobMessageBase{JobID: "1"}, false); q.exact || !q.t.Equal(at) {
+		t.Fatalf("estimate: %+v", q)
+	}
+	real := at.Add(-time.Hour)
+	c.noteQueued(&scaleset.JobMessageBase{JobID: "1", QueueTime: real}, time.Time{})
+	if q := c.queueTime(&scaleset.JobMessageBase{JobID: "1"}, true); !q.exact || !q.t.Equal(real) {
+		t.Fatalf("exact: %+v", q)
 	}
 }
 
