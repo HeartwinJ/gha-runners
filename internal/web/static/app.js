@@ -124,13 +124,17 @@ function StateLabel({ state, long }) {
     ${long && html`<span class="badge badge-soft badge-warning badge-xs">long</span>`}</span>`;
 }
 
-const Panel = ({ title, icon, right, children, cls = "" }) => html`
-  <section class=${"card-panel min-w-0 overflow-hidden " + cls}>
-    <header class="flex min-h-10 flex-wrap items-center gap-2 border-b border-base-300 px-3 py-1.5">
+// Panel: on lg screens the page doesn't scroll; the body between the header (and the optional
+// fixed top and foot) scrolls instead, once the layout gives the panel less height than it wants.
+const Panel = ({ title, icon, right, top, foot, children, cls = "" }) => html`
+  <section class=${"card-panel flex min-w-0 flex-col overflow-hidden " + cls}>
+    <header class="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-base-300 px-3 py-1.5">
       <h2 class="flex items-center gap-2 text-sm font-semibold"><${Icon} name=${icon} cls="size-4 text-base-content/60" />${title}</h2>
       ${right && html`<div class="ml-auto flex flex-wrap items-center gap-2 text-xs text-base-content/60">${right}</div>`}
     </header>
-    ${children}
+    ${top}
+    <div class="min-h-0 flex-1 overflow-auto">${children}</div>
+    ${foot}
   </section>`;
 
 // ---- live connection
@@ -235,11 +239,11 @@ function App() {
         : html`<span class="loading loading-spinner loading-sm"></span> Connecting…`}</div>`;
   }
   const st = d.st;
-  return html`
+  return html`<div class="flex min-h-screen flex-col lg:h-dvh lg:min-h-0 lg:overflow-hidden">
     <${Header} r=${r} st=${st} />
     <${StatusStrip} st=${st} act=${act} busy=${busy} lost=${d.conn === "lost"} />
     <${Lost} d=${d} />
-    <main class=${"p-3 transition-opacity " + (d.conn === "lost" ? "opacity-60" : "")}>
+    <main class=${"p-3 transition-opacity lg:flex lg:min-h-0 lg:flex-1 lg:flex-col " + (d.conn === "lost" ? "opacity-60" : "")}>
       ${r.page === "overview" && html`<${Overview} d=${d} act=${act} busy=${busy} loadAll=${loadAll} />`}
       ${r.page === "image" && html`<${ImagePage} st=${st} act=${act} busy=${busy} />`}
       ${r.page === "logs" && html`<${LogsPage} name=${r.name} st=${st} />`}
@@ -248,7 +252,7 @@ function App() {
       <div role="status" class=${"alert alert-soft border py-2 text-sm shadow-lg " + (toast.ok ? "alert-success" : "alert-error")}>
         <${Icon} name=${toast.ok ? "circle-check" : "circle-x"} /><span>${toast.message}</span>
         <button type="button" class="btn btn-ghost btn-xs btn-square" aria-label="Dismiss" onClick=${() => setToast(null)}><${Icon} name="x" cls="size-3.5" /></button>
-      </div></div>`}`;
+      </div></div>`}</div>`;
 }
 
 function ThemeToggle() {
@@ -262,7 +266,7 @@ function Header({ r, st }) {
   const tab = (href, page, icon, label) => html`<${Link} href=${href}
     cls=${"btn btn-ghost btn-sm gap-2 font-medium " + (r.page === page ? "bg-base-200 text-base-content" : "text-base-content/70")}>
     <${Icon} name=${icon} /><span class="hidden sm:inline">${label}</span></${Link}>`;
-  return html`<header class="sticky top-0 z-30 border-b border-base-300 bg-base-100">
+  return html`<header class="sticky top-0 z-30 shrink-0 border-b border-base-300 bg-base-100">
     <div class="flex h-12 items-center gap-2 px-3">
       <${Link} href="/" cls="mr-1 flex shrink-0 items-center gap-2 font-semibold tracking-tight">
         <span class="grid size-7 place-items-center rounded-lg bg-primary text-primary-content"><${Icon} name="container" /></span>
@@ -285,7 +289,7 @@ function StatusStrip({ st, act, busy, lost }) {
   const L = lost ? { pill: "badge-muted", icon: "wifi-off" } : LEVEL[h.level];
   const parts = [c.starting && `${c.starting} starting`, c.idle && `${c.idle} idle`, c.finishing && `${c.finishing} finishing`].filter(Boolean);
   const range = Array.from({ length: c.max }, (_, i) => i + 1);
-  return html`<div class="border-b border-base-300 bg-base-100">
+  return html`<div class="shrink-0 border-b border-base-300 bg-base-100">
     <div class=${"flex flex-wrap items-center gap-x-5 gap-y-2 px-3 py-2 text-sm " + (lost ? "[&>span]:opacity-60" : "")}>
       <span class=${"badge badge-soft gap-1.5 font-medium " + L.pill}><${Icon} name=${L.icon} cls="size-3.5" />${h.title}
         ${h.reasons.length > 1 && html`<span class="opacity-70">+${h.reasons.length - 1}</span>`}</span>
@@ -321,7 +325,7 @@ function Lost({ d }) {
   useTick();
   const n = Date.now() + offset; // real time: now() is frozen while the stream is down
   if (d.conn !== "lost" || Date.now() - d.lostAt < 2000) return null;
-  return html`<div role="alert" class="flex items-center gap-2 border-b border-warning/40 bg-warning/15 px-3 py-1.5 text-sm">
+  return html`<div role="alert" class="flex shrink-0 items-center gap-2 border-b border-warning/40 bg-warning/15 px-3 py-1.5 text-sm">
     <${Icon} name="wifi-off" /><b class="font-medium">Live updates stopped</b>
     <span class="text-base-content/70">— reconnecting. Everything below is as of ${clock(d.at, true)} (${human((n - d.at) / 1000)} ago).</span></div>`;
 }
@@ -330,13 +334,13 @@ function Lost({ d }) {
 
 function Overview({ d, act, busy, loadAll }) {
   const st = d.st;
-  return html`<div class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_22rem] 2xl:grid-cols-[minmax(0,1fr)_26rem]">
-    <div class="flex min-w-0 flex-col gap-3">
+  return html`<div class="grid grid-cols-1 gap-3 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_22rem] lg:grid-rows-[minmax(0,1fr)] 2xl:grid-cols-[minmax(0,1fr)_26rem]">
+    <div class="flex min-w-0 flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
       <${NowPanel} st=${st} />
       <${History} d=${d} loadAll=${loadAll} />
     </div>
-    <div class="flex min-w-0 flex-col gap-3">
-      <${ImageCard} st=${st} act=${act} busy=${busy} />
+    <div class="flex min-w-0 flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+      <${ImageCard} st=${st} act=${act} busy=${busy} cls="shrink-0" />
       <${SystemCard} st=${st} />
       <${Activity} events=${d.events} />
     </div>
@@ -350,12 +354,16 @@ function NowPanel({ st }) {
   const waiting = st.queue.jobs;
   const job = (j) => html`<div class="min-w-0"><div class="truncate"><${Ext} href=${j.url || j.URL}><b class="font-medium">${j.name || j.Name}</b></${Ext}></div>
     <div class="truncate text-xs text-base-content/60">${j.repo || j.Repo} · ${j.workflow || j.Workflow}</div></div>`;
-  return html`<${Panel} title="Now" icon="activity"
+  const foot = (waiting.length > 0 || st.queue.error) && html`<p class="shrink-0 border-t lg:max-h-24 lg:overflow-y-auto border-base-300 px-3 py-1.5 text-xs text-base-content/50">
+      Waiting jobs come from GitHub's API, checked <${Ago} t=${st.queue.checkedAt} /> (again when jobs start or finish).
+      ${st.capacity.starting > 0 && " Starting runners take waiting jobs once they are ready."}
+      ${st.queue.error && html`<span class="text-warning"> Last check failed: ${st.queue.error}</span>`}</p>`;
+  return html`<${Panel} title="Now" icon="activity" cls="shrink-0 lg:max-h-[50%]" foot=${foot}
     right=${html`<span>${st.capacity.running} running · ${waiting.length} waiting</span>`}>
     ${runners.length + waiting.length === 0
       ? html`<p class="px-3 py-6 text-center text-sm text-base-content/60">Nothing running or waiting.
           ${st.capacity.paused ? " Paused: new jobs wait until resumed." : " A runner starts when a matching job is queued."}</p>`
-      : html`<div class="overflow-x-auto"><table class="table table-sm table-modern">
+      : html`<table class="table table-sm table-modern table-pin-rows">
           <thead><tr><th class="w-28">State</th><th>Job</th><th class="hidden sm:table-cell">Runner</th><th class="w-20 text-right">For</th><th class="w-10"></th></tr></thead>
           <tbody>
             ${runners.map((r) => html`<tr key=${r.name}>
@@ -372,11 +380,7 @@ function NowPanel({ st }) {
               <td class="hidden text-xs text-base-content/50 sm:table-cell">no runner yet</td>
               <td class="text-right"><${Elapsed} t=${j.created} /></td><td></td>
             </tr>`)}
-          </tbody></table></div>`}
-    ${(waiting.length > 0 || st.queue.error) && html`<p class="border-t border-base-300 px-3 py-1.5 text-xs text-base-content/50">
-      Waiting jobs come from GitHub's API, checked <${Ago} t=${st.queue.checkedAt} /> (again when jobs start or finish).
-      ${st.capacity.starting > 0 && " Starting runners take waiting jobs once they are ready."}
-      ${st.queue.error && html`<span class="text-warning"> Last check failed: ${st.queue.error}</span>`}</p>`}
+          </tbody></table>`}
   </${Panel}>`;
 }
 
@@ -393,7 +397,7 @@ function DayLine({ day }) {
     [day.total ? human(day.runMedian) : "–", "median run"],
     [`${day.jobMinutes}`, "job minutes", "", "Sum of job run times (runner start-up and clean-up not included)"],
   ];
-  return html`<div class="flex flex-wrap gap-x-4 gap-y-1 border-b border-base-300 bg-base-200/40 px-3 py-1.5 text-xs">
+  return html`<div class="flex shrink-0 flex-wrap gap-x-4 gap-y-1 border-b border-base-300 bg-base-200/40 px-3 py-1.5 text-xs">
     <span class="font-medium text-base-content/60">Last 24 h</span>
     ${items.map(([v, label, cls, title]) => html`<span title=${title}><b class=${"tabular-nums " + (cls || "")}>${v}</b> <span class="text-base-content/60">${label}</span></span>`)}
   </div>`;
@@ -410,7 +414,7 @@ function History({ d, loadAll }) {
       (!s || `${j.Repo} ${j.Workflow} ${j.Name} ${j.Runner}`.toLowerCase().includes(s)));
   }, [d.jobs, q, res]);
   const more = !d.allJobs && st.jobsTotal > d.jobs.length;
-  return html`<${Panel} title="History" icon="history" right=${html`
+  return html`<${Panel} title="History" icon="history" cls="lg:min-h-48 lg:flex-1" top=${html`<${DayLine} day=${st.day} />`} right=${html`
       <label class="input input-xs w-44"><${Icon} name="search" cls="size-3.5 opacity-50" />
         <input type="search" placeholder="repo, workflow, job…" value=${q} onInput=${(e) => setQ(e.target.value)} aria-label="Filter jobs" /></label>
       <select class="select select-xs w-28" value=${res} onChange=${(e) => setRes(e.target.value)} aria-label="Result">
@@ -418,10 +422,9 @@ function History({ d, loadAll }) {
         <option value="canceled">Canceled</option><option value="unknown">Unknown</option></select>
       <span class="tabular-nums">${rows.length} of ${more ? `${d.jobs.length} loaded (${st.jobsTotal} kept)` : d.jobs.length}</span>
       ${more && html`<button class="btn btn-default btn-xs" onClick=${loadAll}>Load all</button>`}`}>
-    <${DayLine} day=${st.day} />
     ${rows.length === 0
       ? html`<p class="px-3 py-6 text-center text-sm text-base-content/60">${d.jobs.length ? "No jobs match." : "No jobs yet."}</p>`
-      : html`<div class="overflow-x-auto"><table class="table table-sm table-modern">
+      : html`<table class="table table-sm table-modern table-pin-rows">
         <thead><tr><th class="w-8 sm:w-28">Result</th><th>Job</th><th class="hidden md:table-cell">Repository</th><th class="hidden xl:table-cell">Runner</th>
           <th class="hidden text-right sm:table-cell" title="Queued → runner assigned">Pickup</th><th class="text-right">Ran</th><th class="text-right">Finished</th></tr></thead>
         <tbody>${rows.slice(0, limit).map((j) => html`<tr key=${j.Seq}>
@@ -434,7 +437,7 @@ function History({ d, loadAll }) {
             ${T(j.Queued) && !j.QueuedExact ? "≥ " : ""}${span(j.Queued, j.Assigned)}</td>
           <td class="whitespace-nowrap text-right tabular-nums">${span(j.Assigned, j.Finished)}</td>
           <td class="whitespace-nowrap text-right text-base-content/60" title=${T(j.Finished) ? fullTime(T(j.Finished)) : ""}>${T(j.Finished) ? clock(T(j.Finished)) : "–"}</td>
-        </tr>`)}</tbody></table></div>
+        </tr>`)}</tbody></table>
         ${rows.length > limit && html`<div class="border-t border-base-300 p-2 text-center">
           <button class="btn btn-ghost btn-xs" onClick=${() => setLimit(limit + 200)}>Show ${Math.min(200, rows.length - limit)} more</button></div>`}`}
   </${Panel}>`;
@@ -451,7 +454,7 @@ const PHASE = {
 function SystemCard({ st }) {
   const ctl = st.controller, g = st.github, q = st.queue, disk = st.disk;
   const connected = ctl.phase === "running";
-  return html`<${Panel} title="System" icon="server">
+  return html`<${Panel} title="System" icon="server" cls="shrink-0">
     <${KV} rows=${[
       ["Controller", html`<span class="font-mono text-xs">${ctl.version}</span> · ${PHASE[ctl.phase] || ctl.phase}
         <span class="text-base-content/60"> · up <${Ago} t=${ctl.since} suffix="" /></span>
@@ -460,7 +463,7 @@ function SystemCard({ st }) {
         ${T(g.at) && html`<div class="text-xs text-base-content/60" title="GitHub's own count for the scale set, sent with each message">
           GitHub says: ${g.assigned} assigned · ${g.running} running · ${g.registered} registered runner(s), <${Ago} t=${g.at} /></div>`}`],
       ["Scale set", html`<span class="font-mono text-xs">${ctl.scaleSet}${ctl.scaleSetId ? ` #${ctl.scaleSetId}` : ""}</span>
-        <div class="mt-1 flex flex-wrap gap-1">${ctl.labels.map((l) => html`<span class="badge badge-muted badge-xs font-mono">${l}</span>`)}</div>`],
+        <div class="mt-1 flex flex-wrap gap-1">${(ctl.labels || []).map((l) => html`<span class="badge badge-muted badge-xs font-mono">${l}</span>`)}</div>`],
       ["Queue check", q.enabled ? html`<${Ago} t=${q.checkedAt} />${q.error && html`<div class="text-xs text-warning">failing: ${q.error}</div>`}`
         : html`<span class="text-base-content/60">not yet run</span>`],
       ["Disk", html`<span class=${disk.low ? "text-error" : ""}>${gib(disk.free)} free</span>
@@ -499,10 +502,10 @@ function RebuildButton({ im, act, busy, cls = "btn-xs" }) {
     </div><form method="dialog" class="modal-backdrop"><button>close</button></form></dialog>`;
 }
 
-function ImageCard({ st, act, busy }) {
+function ImageCard({ st, act, busy, cls }) {
   const im = st.image;
   const latest = !im.latest ? "" : im.latest === im.runnerVersion ? "latest" : `${im.latest} available`;
-  return html`<${Panel} title="Runner image" icon="box" right=${html`<${RebuildButton} im=${im} act=${act} busy=${busy} />
+  return html`<${Panel} title="Runner image" icon="box" cls=${cls} right=${html`<${RebuildButton} im=${im} act=${act} busy=${busy} />
       <${Link} href="/image" cls="btn btn-ghost btn-xs">Details</${Link}>`}>
     <${KV} rows=${[
       ["Image", html`<span class="block truncate font-mono text-xs" title=${im.ref}>${im.ref}</span>`],
@@ -527,11 +530,11 @@ function eventIcon(e) {
 function Activity({ events }) {
   const [problems, setProblems] = useState(false);
   const shown = problems ? events.filter((e) => e.level !== "info") : events;
-  return html`<${Panel} title="Activity" icon="list" cls="flex flex-col lg:max-h-[calc(100vh-14rem)]" right=${html`
+  return html`<${Panel} title="Activity" icon="list" cls="lg:min-h-40 lg:flex-1" right=${html`
       <label class="flex cursor-pointer items-center gap-1.5"><input type="checkbox" class="checkbox checkbox-xs" checked=${problems}
         onChange=${(e) => setProblems(e.target.checked)} />problems only</label>`}>
     ${shown.length === 0 ? html`<p class="px-3 py-6 text-center text-sm text-base-content/60">${problems ? "No problems logged." : "Nothing yet."}</p>`
-      : html`<ol class="min-h-0 flex-1 divide-y divide-base-300 overflow-y-auto">
+      : html`<ol class="divide-y divide-base-300">
         ${shown.slice(0, 300).map((e) => {
           const [icon, cls] = eventIcon(e);
           const ms = T(e.time);
@@ -547,9 +550,10 @@ function Activity({ events }) {
 
 function TestOutput({ title, t }) {
   if (!t) return null;
-  return html`<${Panel} title=${title} icon="shield-check" right=${html`<span class="font-mono">${t.image}</span>`}>
-    <div class="px-3 py-2 text-sm"><${SelfTestLine} t=${t} image=${t.image} />${t.error && html`<div class="text-error">${t.error}</div>`}</div>
-    ${t.output && html`<pre class="max-h-96 overflow-auto border-t border-base-300 bg-base-200/50 p-3 font-mono text-xs whitespace-pre-wrap">${t.output}</pre>`}
+  return html`<${Panel} title=${title} icon="shield-check" cls="lg:min-h-32" right=${html`<span class="font-mono">${t.image}</span>`}
+    top=${html`<div class="shrink-0 px-3 py-2 text-sm"><${SelfTestLine} t=${t} image=${t.image} /></div>`}>
+    ${t.error && html`<div class="border-t border-base-300 px-3 py-2 text-sm text-error">${t.error}</div>`}
+    ${t.output && html`<pre class="max-h-96 overflow-auto lg:max-h-none lg:overflow-visible border-t border-base-300 bg-base-200/50 p-3 font-mono text-xs whitespace-pre-wrap">${t.output}</pre>`}
   </${Panel}>`;
 }
 
@@ -565,9 +569,9 @@ function ImagePage({ st, act, busy }) {
     return () => { live = false; };
   }, [im.ref]);
   const rows = (sw && sw.rows || []).filter((r) => !q || r.join(" ").toLowerCase().includes(q.trim().toLowerCase()));
-  return html`<div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-    <div class="flex min-w-0 flex-col gap-3">
-      <${ImageCard} st=${st} act=${act} busy=${busy} />
+  return html`<div class="grid grid-cols-1 gap-3 lg:min-h-0 lg:flex-1 lg:grid-cols-2 lg:grid-rows-[minmax(0,1fr)]">
+    <div class="flex min-w-0 flex-col gap-3 lg:min-h-0 lg:overflow-y-auto">
+      <${ImageCard} st=${st} act=${act} busy=${busy} cls="shrink-0" />
       <${TestOutput} title="Self-test of the active image" t=${im.selfTest && im.selfTest.image === im.ref ? im.selfTest : null} />
       <${TestOutput} title="Failed self-test of the last rebuild" t=${im.failedTest} />
     </div>
@@ -577,8 +581,8 @@ function ImagePage({ st, act, busy }) {
         <span class="tabular-nums">${sw && !sw.error ? rows.length : "–"} tools</span>`}>
       ${!sw ? html`<p class="px-3 py-6 text-center text-sm text-base-content/60"><span class="loading loading-spinner loading-xs"></span> Reading the image…</p>`
         : sw.error ? html`<p class="px-3 py-4 text-sm text-error">${sw.error}</p>`
-        : html`<div class="overflow-x-auto"><table class="table table-sm table-modern"><thead><tr><th>Tool</th><th>Version</th></tr></thead>
-          <tbody>${rows.map((r) => html`<tr>${r.map((c, i) => html`<td class=${i ? "font-mono text-xs text-base-content/80" : "font-medium"}>${c}</td>`)}</tr>`)}</tbody></table></div>`}
+        : html`<table class="table table-sm table-modern table-pin-rows"><thead><tr><th>Tool</th><th>Version</th></tr></thead>
+          <tbody>${rows.map((r) => html`<tr>${r.map((c, i) => html`<td class=${i ? "font-mono text-xs text-base-content/80" : "font-medium"}>${c}</td>`)}</tr>`)}</tbody></table>`}
     </${Panel}>
   </div>`;
 }
@@ -605,8 +609,8 @@ function LogsPage({ name, st }) {
   }, [name]);
   useEffect(() => { if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight; }, [lines]);
   const r = st.runners.find((x) => x.name === name);
-  return html`<div class="flex flex-col gap-3">
-    <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
+  return html`<div class="flex flex-col gap-3 lg:min-h-0 lg:flex-1">
+    <div class="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1">
       <${Link} href="/" cls="btn btn-ghost btn-sm gap-1.5"><${Icon} name="arrow-left" />Overview</${Link}>
       <h1 class="font-mono text-base font-semibold">${name}</h1>
       ${r ? html`<span class="text-sm"><${StateLabel} state=${r.state} /></span>` : html`<span class="badge badge-muted badge-sm">no longer running</span>`}
@@ -616,12 +620,12 @@ function LogsPage({ name, st }) {
           : status.s === "connecting" ? html`<span class="loading loading-spinner loading-xs"></span>connecting`
           : html`<span class="live-dot bg-base-content/30"></span>ended`}</span>
     </div>
-    <div class="overflow-hidden rounded-box border border-base-300 bg-neutral">
+    <div class="overflow-hidden rounded-box border border-base-300 bg-neutral lg:min-h-0 lg:flex-1">
       <pre ref=${box} onScroll=${(e) => { const b = e.target; pinned.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}
-        class="h-[calc(100vh-12rem)] overflow-auto p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-neutral-content/90">${lines.join("\n")}
+        class="h-[calc(100vh-12rem)] overflow-auto p-3 lg:h-full font-mono text-xs leading-relaxed whitespace-pre-wrap text-neutral-content/90">${lines.join("\n")}
 ${status.s === "ended" && html`<span class="text-warning">— ${status.msg}</span>`}</pre>
     </div>
-    <p class="text-xs text-base-content/50">The runner container's own output (last 500 lines, then live). Step logs are on GitHub.</p>
+    <p class="shrink-0 text-xs text-base-content/50">The runner container's own output (last 500 lines, then live). Step logs are on GitHub.</p>
   </div>`;
 }
 
