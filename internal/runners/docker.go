@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,6 +32,8 @@ const (
 
 	roleRunner   = "runner"
 	roleSelfTest = "self-test"
+	roleBuilder  = "builder"
+	roleInspect  = "inspect"
 )
 
 // Docker wraps the Docker API for runner containers.
@@ -209,15 +213,24 @@ func (d *Docker) SelfTest(ctx context.Context, image string) (SelfTestResult, er
 	return res, nil
 }
 
-// CleanupSelfTests removes self-test containers left behind by an earlier controller run.
-func (d *Docker) CleanupSelfTests(ctx context.Context) error {
-	f := filters.NewArgs(filters.Arg("label", LabelManaged+"=true"), filters.Arg("label", LabelRole+"="+roleSelfTest))
-	list, err := d.api.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
-	if err != nil {
-		return err
+// CleanupHelpers removes what an earlier controller run left behind when it stopped during a
+// self-test or an image build: helper containers (never runners) and build context directories.
+func (d *Docker) CleanupHelpers(ctx context.Context) error {
+	for _, role := range []string{roleSelfTest, roleBuilder, roleInspect} {
+		f := filters.NewArgs(filters.Arg("label", LabelManaged+"=true"), filters.Arg("label", LabelRole+"="+role))
+		list, err := d.api.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+		if err != nil {
+			return err
+		}
+		for _, c := range list {
+			if err := d.Remove(ctx, c.ID); err != nil {
+				return err
+			}
+		}
 	}
-	for _, c := range list {
-		if err := d.Remove(ctx, c.ID); err != nil {
+	dirs, _ := filepath.Glob(filepath.Join(d.cfg.StateDir, buildDirPrefix+"*"))
+	for _, dir := range dirs {
+		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
 	}

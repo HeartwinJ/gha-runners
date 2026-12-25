@@ -598,7 +598,8 @@ function LogsPage({ name, st }) {
     setLines([]);
     setStatus({ s: "connecting" });
     const es = new EventSource("/events/runners/" + encodeURIComponent(name) + "/logs");
-    es.onopen = () => setStatus({ s: "live" });
+    // Also after a reconnect, when the server sends the last lines again: start over, don't repeat them.
+    es.onopen = () => { setLines([]); setStatus({ s: "live" }); };
     es.addEventListener("lines", (e) => {
       const more = JSON.parse(e.data);
       setLines((l) => l.concat(more).slice(-5000));

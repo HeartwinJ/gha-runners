@@ -58,7 +58,7 @@ run_one() {
     v=$(cat "$scope/pids.peak" 2>/dev/null || echo 0); (( v > pids )) && pids=$v
     [[ -n $vol ]] && size=$(du -sh "$vol" 2>/dev/null | cut -f1)
     if (( $(date +%s) - t0 > IDLE )) && ! docker logs "$name" 2>&1 | grep -q 'Running job'; then
-      log "runner $n got no job within ${IDLE}s, removing"; docker rm -f "$name" >/dev/null; break
+      log "runner $n got no job within ${IDLE}s, removing"; docker rm -f -v "$name" >/dev/null; break
     fi
     sleep 5
   done

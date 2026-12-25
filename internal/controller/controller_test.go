@@ -3,6 +3,8 @@ package controller
 import (
 	"io"
 	"log/slog"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +72,40 @@ func TestImageRepo(t *testing.T) {
 		if got := imageRepo(in); got != want {
 			t.Errorf("imageRepo(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestOldImages(t *testing.T) {
+	refs := []string{
+		"localhost/gha-runner:dev",                   // configured
+		"localhost/gha-runner:2.339.0-20261220-0300", // active
+		"localhost/gha-runner:2.338.2-20261213-0300", // superseded
+		"localhost/gha-runner:mine",                  // someone's own tag
+		"localhost/other:2.338.2-20261213-0300",      // another repository
+	}
+	got := oldImages(refs, refs[0], refs[1])
+	if len(got) != 1 || got[0] != refs[2] {
+		t.Fatalf("oldImages = %v, want only %s", got, refs[2])
+	}
+}
+
+func TestWithoutURL(t *testing.T) {
+	_, err := http.Get("http://127.0.0.1:1/services/SECRET")
+	if err == nil || !strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("expected an error naming the URL, got %v", err)
+	}
+	if got := withoutURL(err).Error(); strings.Contains(got, "SECRET") {
+		t.Fatalf("webhook secret in %q", got)
+	}
+}
+
+func TestBetween(t *testing.T) {
+	now := time.Now()
+	if got := between(time.Time{}, now); got != "unknown" {
+		t.Errorf("unset start: %s", got)
+	}
+	if got := between(now, now.Add(90*time.Second)); got != "1m30s" {
+		t.Errorf("90 s: %s", got)
 	}
 }
 

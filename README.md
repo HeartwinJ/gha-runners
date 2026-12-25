@@ -127,7 +127,8 @@ jobs:
 
 To reach the status page from elsewhere, create a Cloudflare Tunnel, route a hostname to
 `http://controller:8080`, protect it with a Cloudflare Access policy, set
-`GHA_RUNNERS_CLOUDFLARE_TUNNEL_TOKEN` and start with `COMPOSE_PROFILES=tunnel`.
+`GHA_RUNNERS_CLOUDFLARE_TUNNEL_TOKEN` in a `.env` file next to `compose.yml` (Compose doesn't read
+`/etc/gha-runners/gha-runners.env`) and start with `COMPOSE_PROFILES=tunnel`.
 
 Using a deployment tool (Komodo, Portainer, …)? Point it at `compose.yml` and put the settings in
 the stack's environment instead of the env file; values set there take precedence.
@@ -137,7 +138,8 @@ the stack's environment instead of the env file; values set there take precedenc
 All settings are environment variables prefixed `GHA_RUNNERS_`. The controller reads, in order: the
 container's environment (from the stack's `.env` or your deployment tool), then
 `/etc/gha-runners/gha-runners.env`, then built-in defaults. The host scripts read the same env file.
-[`gha-runners.env.example`](gha-runners.env.example) lists every setting with its default.
+[`gha-runners.env.example`](gha-runners.env.example) lists every setting with its default. Settings
+marked `[compose]` there are used by Compose itself, so they work only from `.env` or the environment.
 
 ## Testing tools
 
@@ -171,6 +173,9 @@ with Node: `cd internal/web/ui && npm ci && npm run build` (CI checks they are c
 - Sysbox stops a job from becoming root on the host, but every runner still runs untrusted code from
   your workflows on your server. Only connect these runners to repositories you trust, and never to
   public repositories that accept pull requests from forks.
+- The controller and the tunnel are on their own Docker network, so jobs can't reach the web UI. Jobs
+  do share a network with each other, the cache server and the registry mirrors: concurrent jobs can
+  reach each other's ports, and any job can write cache entries that other repositories' jobs restore.
 - The controller has the host's Docker socket mounted, which is equivalent to root on the host.
   Protect the status page (password, and Cloudflare Access if published) and the GitHub App key.
 

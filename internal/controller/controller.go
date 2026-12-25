@@ -156,6 +156,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 func (c *Controller) Run(ctx context.Context) error {
 	if err := c.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		c.setPhase("stopped", err.Error())
+		c.alert("error", "controller stopped, no jobs are taken until it is restarted: "+err.Error())
 		return err
 	}
 	return nil
@@ -173,8 +174,8 @@ func (c *Controller) run(ctx context.Context) error {
 	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
 		return err
 	}
-	if err := c.docker.CleanupSelfTests(ctx); err != nil {
-		return fmt.Errorf("remove old self-test containers: %w", err)
+	if err := c.docker.CleanupHelpers(ctx); err != nil {
+		return fmt.Errorf("remove old helper containers: %w", err)
 	}
 	if err := c.adoptRunners(ctx); err != nil {
 		return err
@@ -210,7 +211,7 @@ func (c *Controller) run(ctx context.Context) error {
 		c.info("self-test of " + img + " passed in " + res.Duration.Round(time.Second).String())
 	}
 
-	ss, err := c.ensureScaleSet(ctx)
+	ss, err := c.registerScaleSet(ctx)
 	if err != nil {
 		return err
 	}
@@ -230,9 +231,44 @@ func (c *Controller) run(ctx context.Context) error {
 	return c.listen(ctx, ss.ID)
 }
 
+// registerScaleSet calls ensureScaleSet until it succeeds. GitHub or the network may be down when the
+// controller starts (e.g. right after a host reboot); that must not stop it for good.
+func (c *Controller) registerScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
+	c.setPhase("connecting", "")
+	backoff := 5 * time.Second
+	for {
+		ss, err := c.ensureScaleSet(ctx)
+		if err == nil {
+			return ss, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		c.log.Error("registering the scale set failed; retrying", "error", err, "in", backoff)
+		c.setPhase("reconnecting", err.Error())
+		c.event(Event{Level: "error", Text: "registering the scale set failed (" + err.Error() + "); retrying in " + backoff.String()})
+		if !sleep(ctx, backoff) {
+			return nil, ctx.Err()
+		}
+		backoff = min(backoff*2, 2*time.Minute)
+	}
+}
+
+// sleep waits for d; it reports false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // ensureScaleSet reuses the scale set if it exists with the configured labels. Labels can't be
-// changed on an existing scale set (actions/scaleset#140), so a label change recreates it. The
-// controller has no runners at this point, and queued jobs wait for the new scale set.
+// changed on an existing scale set (actions/scaleset#140), so a label change recreates it; queued
+// jobs wait for the new scale set.
 func (c *Controller) ensureScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
 	groupID := 1
 	if !strings.EqualFold(c.cfg.RunnerGroup, scaleset.DefaultRunnerGroup) {
@@ -308,10 +344,8 @@ func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 		c.log.Error("listener stopped; reconnecting", "error", err, "in", backoff)
 		c.setPhase("reconnecting", err.Error())
 		c.event(Event{Level: "error", Text: "lost the GitHub connection (" + err.Error() + "); retrying in " + backoff.String()})
-		select {
-		case <-ctx.Done():
+		if !sleep(ctx, backoff) {
 			return ctx.Err()
-		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, 2*time.Minute)
 	}
@@ -358,7 +392,16 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			c.mu.Unlock()
 		}
 	}
-	return c.reconcile(ctx)
+	// A runner that can't be started must not fail the message: the listener would drop the GitHub
+	// session and get the same message again, recording its completed jobs twice. The next poll (at
+	// most about a minute away) tries again.
+	if err := c.reconcile(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.log.Error("start runners; will retry", "error", err)
+	}
+	return nil
 }
 
 // reconcile starts runners until there is one per assigned job (up to MaxRunners).
@@ -377,6 +420,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		name := c.cfg.ScaleSetName + "-" + randomHex(4)
 		jit, err := c.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, ssID)
 		if err != nil {
+			c.event(Event{Level: "error", Text: "registering a new runner with GitHub failed (will retry): " + err.Error()})
 			return fmt.Errorf("generate JIT config: %w", err)
 		}
 		// Track the runner before its container exists, so the reaper never sees an untracked new runner.
@@ -497,7 +541,7 @@ func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 	}
 	c.touchLocked()
 	c.mu.Unlock()
-	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", nonNeg(job.Assigned.Sub(job.Queued)).Round(time.Second))
+	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", between(job.Queued, job.Assigned))
 	c.event(Event{Runner: j.RunnerName, URL: job.URL, Text: job.Repo + " · " + job.Name + " started on " + j.RunnerName})
 }
 
@@ -524,10 +568,10 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	c.touchLocked()
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
-		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
+		"duration", between(job.Assigned, job.Finished))
 	ran := ""
 	if !job.Assigned.IsZero() {
-		ran = " in " + nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second).String()
+		ran = " in " + between(job.Assigned, job.Finished)
 	}
 	result := job.Result
 	if result == "" {
@@ -618,6 +662,7 @@ func (c *Controller) reap(ctx context.Context) error {
 		surplus := c.activeRunnersLocked() > want
 		c.mu.Unlock()
 		var reason string
+		idle := false
 		switch {
 		case !known:
 			reason = "not tracked by this controller"
@@ -628,8 +673,13 @@ func (c *Controller) reap(ctx context.Context) error {
 		case ct.State == "exited" || ct.State == "dead":
 			reason = "container " + ct.State
 		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout && !c.docker.RunnerBusy(ctx, ct.ID):
-			reason = "idle without a job"
+			reason, idle = "idle without a job", true
 		default:
+			continue
+		}
+		// Unregister an idle runner before removing it: GitHub refuses while it has a job, so one
+		// that was assigned a job just now is left alone.
+		if idle && !c.removeRegistration(ctx, ct.RunnerName) {
 			continue
 		}
 		c.log.Info("removing runner", "runner", ct.RunnerName, "reason", reason)
@@ -639,7 +689,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			continue
 		}
 		// A runner that finished a job unregisters itself; anything else may still be registered.
-		if !hasJob {
+		if !hasJob && !idle {
 			c.removeRegistration(ctx, ct.RunnerName)
 		}
 		c.mu.Lock()
@@ -713,23 +763,25 @@ func (c *Controller) adoptRunners(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) removeRegistration(ctx context.Context, name string) {
+// removeRegistration unregisters a runner from GitHub; it reports whether it is unregistered now.
+func (c *Controller) removeRegistration(ctx context.Context, name string) bool {
 	if name == "" {
-		return
+		return true
 	}
 	ref, err := c.gh.GetRunnerByName(ctx, name)
 	if err != nil {
 		c.log.Warn("look up runner registration", "runner", name, "error", err)
-		return
+		return false
 	}
 	if ref == nil {
-		return
+		return true
 	}
 	if err := c.gh.RemoveRunner(ctx, int64(ref.ID)); err != nil {
 		c.log.Warn("remove runner registration", "runner", name, "error", err)
-		return
+		return false
 	}
 	c.log.Info("removed runner registration", "runner", name)
+	return true
 }
 
 // Snapshot returns a copy of the current state for the status page.
@@ -791,7 +843,13 @@ func workflowName(ref string) string {
 	return ref
 }
 
-func nonNeg(d time.Duration) time.Duration { return max(d, 0) }
+// between formats the time from a to b ("unknown" if either is unset).
+func between(a, b time.Time) string {
+	if a.IsZero() || b.IsZero() {
+		return "unknown"
+	}
+	return max(b.Sub(a), 0).Round(time.Second).String()
+}
 
 func randomHex(n int) string {
 	b := make([]byte, n)

@@ -49,10 +49,14 @@ jobs:
         run: docker compose config -q && COMPOSE_PROFILES=tunnel docker compose config -q
 
   images:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: build runner and controller images (amd64)
+      - name: build runner and controller images
         run: docker compose build
       - name: runner image contents
         run: docker run --rm --entrypoint cat localhost/gha-runner:dev /usr/share/gha-runners/SOFTWARE.md

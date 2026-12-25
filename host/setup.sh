@@ -88,7 +88,7 @@ if ! jq -e 'has("bip") and has("default-address-pools")' "$WORK/daemon.before" >
   docker network ls -q | xargs -r docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' \
     | grep -q "${pool_prefix//./\\.}\." && die "$NEW_POOL is used by a docker network; set GHA_RUNNERS_DOCKER_ADDRESS_POOL"
   PLAN_DAEMON=1
-  echo "    daemon.json will get: bip=$cur_bip (unchanged), default-address-pools=$NEW_POOL size 24 (future networks only)"
+  echo "    daemon.json will get what it lacks of: bip=$cur_bip (unchanged), default-address-pools=$NEW_POOL size 24 (future networks only)"
 fi
 
 if [[ -z ${SKIP_SYSBOX:-} ]]; then
@@ -98,9 +98,10 @@ fi
 
 if [[ -n ${PLAN_DAEMON:-} ]]; then
   say "0/4 daemon.json network settings"
+  # "+ .": a value that is already in daemon.json wins; only the missing one is added.
   # --indent 4: the Sysbox installer's pre-check greps for indented keys.
   jq --indent 4 --arg bip "$cur_bip" --arg pool "$NEW_POOL" \
-     '. + {"bip": $bip, "default-address-pools": [{"base": $pool, "size": 24}]}' \
+     '{"bip": $bip, "default-address-pools": [{"base": $pool, "size": 24}]} + .' \
      "$WORK/daemon.before" > "$WORK/daemon.new"
   mkdir -p /etc/docker
   cat "$WORK/daemon.new" > /etc/docker/daemon.json

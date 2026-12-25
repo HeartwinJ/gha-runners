@@ -97,7 +97,16 @@ func (c *Controller) applySettingsLocked() error {
 	}
 	c.syncSettingsLocked()
 	b, _ := json.Marshal(c.settings)
-	return os.WriteFile(filepath.Join(c.cfg.StateDir, settingsFile), b, 0o644)
+	return writeFile(filepath.Join(c.cfg.StateDir, settingsFile), b)
+}
+
+// writeFile replaces a file in one step, so a crash or a full disk can't leave half of it.
+func writeFile(path string, b []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // syncSettingsLocked copies the settings into the status. Caller holds c.mu.
