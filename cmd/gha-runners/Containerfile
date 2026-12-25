@@ -6,9 +6,19 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY runner ./runner
-ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath \
-      -ldflags "-s -w -X github.com/HeartwinJ/gha-runners/internal/controller.Version=${VERSION}" \
+# Version shown in the UI: the VERSION build argument, else the commit of the git checkout, else "dev".
+# (The [t] makes .git optional.)
+COPY go.mod .gi[t] /git/
+ARG VERSION=
+RUN set -e; v=$VERSION; \
+    if [ -z "$v" ] && [ -f /git/HEAD ]; then \
+      v=$(cat /git/HEAD); \
+      case "$v" in "ref: "*) r=${v#ref: }; \
+        v=$(cat "/git/$r" 2>/dev/null || awk -v r="$r" '$2 == r { print $1 }' /git/packed-refs 2>/dev/null || true) ;; esac; \
+      v=$(echo "$v" | cut -c1-7); \
+    fi; \
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X github.com/HeartwinJ/gha-runners/internal/controller.Version=${v:-dev}" \
       -o /out/gha-runners ./cmd/gha-runners
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5

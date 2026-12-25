@@ -239,6 +239,10 @@ func judge(st controller.Status, v view) health {
 		add("error", "Disconnected from GitHub", "No new jobs arrive until the connection is back; retrying. "+st.Problem)
 	case "starting", "connecting":
 		add("info", "Starting", "Connecting to GitHub.")
+	case "self-test-failed":
+		add("error", "Self-test failed", "No runners start until the runner image passes; it is retried automatically. "+st.Problem)
+	case "draining":
+		add("info", "Finishing jobs", "The labels changed: the scale set is recreated when the running jobs are done.")
 	case "self-test":
 		add("info", "Self-testing the runner image", "Runners start once it passes.")
 	}

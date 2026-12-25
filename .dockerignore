@@ -4,4 +4,8 @@
 !internal/
 !go.mod
 !go.sum
+# only what names the commit, for the version shown in the UI (never .git/config: it can hold a token)
+!.git/HEAD
+!.git/packed-refs
+!.git/refs/heads/
 **/node_modules

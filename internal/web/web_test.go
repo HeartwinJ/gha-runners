@@ -389,6 +389,9 @@ func TestView(t *testing.T) {
 	if h := buildView(controller.Status{Phase: "running", Capacity: controller.Capacity{Limit: 2}}, now).Health; h.Level != "ok" || len(h.Reasons) != 0 {
 		t.Errorf("healthy: %+v", h)
 	}
+	if h := buildView(controller.Status{Phase: "self-test-failed", Problem: "2 failure(s)"}, now).Health; h.Level != "error" || !strings.Contains(h.Reasons[0].Detail, "2 failure(s)") {
+		t.Errorf("failed self-test: %+v", h)
+	}
 	if d := summarize(nil, now); d.SuccessPct != -1 {
 		t.Errorf("no jobs: success %d", d.SuccessPct)
 	}

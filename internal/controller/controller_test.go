@@ -99,6 +99,14 @@ func TestWithoutURL(t *testing.T) {
 	}
 }
 
+func TestQueueCheckPause(t *testing.T) {
+	for calls, want := range map[int64]time.Duration{0: queueRecheckMin, 5: queueRecheckMin, 100: 3 * time.Minute, 1000: 30 * time.Minute} {
+		if got := queueCheckPause(calls); got != want {
+			t.Errorf("queueCheckPause(%d) = %v, want %v", calls, got, want)
+		}
+	}
+}
+
 func TestBetween(t *testing.T) {
 	now := time.Now()
 	if got := between(time.Time{}, now); got != "unknown" {

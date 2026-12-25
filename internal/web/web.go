@@ -301,7 +301,7 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 	st := s.c.Snapshot()
-	if st.Phase == "stopped" { // why is only shown after signing in
+	if st.Phase == "stopped" || st.Phase == "self-test-failed" { // why is only shown after signing in
 		http.Error(w, st.Phase, http.StatusServiceUnavailable)
 		return
 	}

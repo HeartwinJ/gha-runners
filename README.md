@@ -21,7 +21,7 @@ and IO priority than the host's other services.
   container per assigned job, up to a maximum. GitHub delivers jobs over a long poll: no webhook and
   no inbound port. Finished runners are removed with their storage; leftovers from crashes or
   restarts are cleaned up automatically. Before taking jobs it runs the runner image's self-test and
-  refuses to start runners if anything fails.
+  starts no runners until it passes (it retries by itself).
 - **Runner image** (`runner/`): the official `ghcr.io/actions/actions-runner` image plus Docker Engine,
   Docker Compose, build tools, `gh`, `jq`, `yq`, `git-lfs`, ffmpeg and, on arm64, a QEMU x86_64
   emulator and x86_64 runtime libraries. It sets the same environment as GitHub's `ubuntu-24.04`
@@ -166,7 +166,7 @@ with Node: `cd internal/web/ui && npm ci && npm run build` (CI checks they are c
 - On arm64 hosts, x64 under QEMU is several times slower than native, and some programs don't run under user-mode
   emulation at all. Prefer arm64 builds or cross-compilation where you can.
 - A scale set's labels can't be changed in place; changing `GHA_RUNNERS_LABELS` recreates the scale
-  set on the next controller start.
+  set on the next controller start, after the jobs still running have finished.
 
 ## Security notes
 

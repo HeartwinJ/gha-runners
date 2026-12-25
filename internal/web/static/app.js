@@ -447,7 +447,8 @@ const KV = ({ rows }) => html`<dl class="grid grid-cols-[auto_minmax(0,1fr)] gap
   ${rows.filter(Boolean).map(([k, v]) => html`<dt class="text-base-content/60">${k}</dt><dd class="min-w-0">${v}</dd>`)}</dl>`;
 
 const PHASE = {
-  starting: "starting", "self-test": "self-testing the image", connecting: "connecting to GitHub",
+  starting: "starting", "self-test": "self-testing the image", "self-test-failed": "self-test failed, retrying",
+  draining: "waiting for running jobs", connecting: "connecting to GitHub",
   running: "running", reconnecting: "reconnecting to GitHub", stopped: "stopped",
 };
 

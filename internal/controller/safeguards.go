@@ -70,6 +70,14 @@ func (c *Controller) diskLoop(ctx context.Context) {
 // queueRecheckMin limits early queue checks (each costs a few GitHub API calls per repository).
 const queueRecheckMin = 30 * time.Second
 
+// queueCallsPerHour caps what queue checks use of GitHub's API limit (at least 5000 calls an hour).
+const queueCallsPerHour = 2000
+
+// queueCheckPause is the least time between two queue checks when one takes this many API calls.
+func queueCheckPause(calls int64) time.Duration {
+	return max(queueRecheckMin, time.Duration(calls)*time.Hour/queueCallsPerHour)
+}
+
 // requestQueueCheck asks watchQueue to look at the queue soon (a job appeared, started or finished).
 func (c *Controller) requestQueueCheck() {
 	select {
@@ -112,6 +120,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 	t := time.NewTicker(c.cfg.CheckEvery)
 	defer t.Stop()
 	for {
+		callsBefore := c.rest.Calls()
 		jobs, err := c.rest.QueuedJobs(ctx, c.cfg.Labels)
 		if ctx.Err() != nil {
 			return
@@ -169,19 +178,15 @@ func (c *Controller) watchQueue(ctx context.Context) {
 		} else if hadError {
 			c.info("checking GitHub's job queue works again")
 		}
-		checked := time.Now()
+		checked, pause := time.Now(), queueCheckPause(c.rest.Calls()-callsBefore)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-c.queueRecheck:
-			if d := queueRecheckMin - time.Since(checked); d > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(d):
-				}
-			}
+		}
+		if d := pause - time.Since(checked); d > 0 && !sleep(ctx, d) {
+			return
 		}
 	}
 }
