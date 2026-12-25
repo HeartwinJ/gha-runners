@@ -90,7 +90,7 @@ type SelfTestRun struct {
 
 // Status is the controller state shown on the status page.
 type Status struct {
-	Phase      string // starting, self-test, connecting, running, reconnecting, stopped
+	Phase      string // starting, self-test, self-test-failed, connecting, draining, running, reconnecting, stopped
 	Problem    string
 	ScaleSet   string
 	ScaleSetID int
@@ -156,6 +156,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 func (c *Controller) Run(ctx context.Context) error {
 	if err := c.run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		c.setPhase("stopped", err.Error())
+		c.alert("error", "controller stopped, no jobs are taken until it is restarted: "+err.Error())
 		return err
 	}
 	return nil
@@ -173,44 +174,20 @@ func (c *Controller) run(ctx context.Context) error {
 	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
 		return err
 	}
-	if err := c.docker.CleanupSelfTests(ctx); err != nil {
-		return fmt.Errorf("remove old self-test containers: %w", err)
+	if err := c.docker.CleanupHelpers(ctx); err != nil {
+		return fmt.Errorf("remove old helper containers: %w", err)
 	}
 	if err := c.adoptRunners(ctx); err != nil {
 		return err
 	}
 
 	if c.cfg.SelfTest {
-		img := c.activeImage()
-		c.setPhase("self-test", "")
-		c.log.Info("running runner image self-test", "image", img)
-		res, err := c.docker.SelfTest(ctx, img)
-		run := &SelfTestRun{Image: img, At: time.Now(), SelfTestResult: res}
-		if err != nil {
-			run.Error = err.Error()
+		if err := c.passSelfTest(ctx); err != nil {
+			return err
 		}
-		c.mu.Lock()
-		c.status.SelfTest = run
-		c.touchLocked()
-		c.mu.Unlock()
-		if err != nil {
-			c.event(Event{Level: "error", Text: "self-test of " + img + " could not run: " + err.Error()})
-			return fmt.Errorf("runner image self-test: %w", err)
-		}
-		if res.Failures != 0 {
-			for _, line := range strings.Split(res.Output, "\n") {
-				if strings.Contains(line, "FAIL") {
-					c.log.Error("self-test", "check", strings.TrimSpace(line))
-				}
-			}
-			c.event(Event{Level: "error", Text: fmt.Sprintf("self-test of %s: %d failure(s); no runners will start", img, res.Failures)})
-			return fmt.Errorf("runner image self-test: %d failure(s); no runners will start (see the status page)", res.Failures)
-		}
-		c.log.Info("self-test passed", "duration", res.Duration.Round(time.Second))
-		c.info("self-test of " + img + " passed in " + res.Duration.Round(time.Second).String())
 	}
 
-	ss, err := c.ensureScaleSet(ctx)
+	ss, err := c.registerScaleSet(ctx)
 	if err != nil {
 		return err
 	}
@@ -230,9 +207,110 @@ func (c *Controller) run(ctx context.Context) error {
 	return c.listen(ctx, ss.ID)
 }
 
+// Waits between self-tests while the image fails: a registry or network problem passes by itself.
+const (
+	selfTestRetryMin = time.Minute
+	selfTestRetryMax = 30 * time.Minute
+)
+
+// passSelfTest runs the active image's self-test until it passes; no runners start before that.
+// It alerts at the first failure only. An error means ctx ended.
+func (c *Controller) passSelfTest(ctx context.Context) error {
+	img := c.activeImage()
+	wait := selfTestRetryMin
+	for attempt := 1; ; attempt++ {
+		c.setPhase("self-test", "")
+		problem := c.selfTest(ctx, img)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if problem == "" {
+			if attempt > 1 {
+				c.alert("info", "self-test of "+img+" passes now; taking jobs")
+			}
+			return nil
+		}
+		c.setPhase("self-test-failed", problem+"; next try "+time.Now().Add(wait).UTC().Format("15:04 MST"))
+		msg := "self-test of " + img + ": " + problem + "; no runners start until it passes (next try in " + wait.String() + ")"
+		if attempt == 1 {
+			c.alert("error", msg)
+		} else {
+			c.log.Error(msg)
+			c.event(Event{Level: "error", Text: msg})
+		}
+		if !sleep(ctx, wait) {
+			return ctx.Err()
+		}
+		wait = min(wait*2, selfTestRetryMax)
+	}
+}
+
+// selfTest runs one self-test, records it for the status page and returns what is wrong ("" = passed).
+func (c *Controller) selfTest(ctx context.Context, img string) string {
+	c.log.Info("running runner image self-test", "image", img)
+	res, err := c.docker.SelfTest(ctx, img)
+	run := &SelfTestRun{Image: img, At: time.Now(), SelfTestResult: res}
+	if err != nil {
+		run.Error = err.Error()
+	}
+	c.mu.Lock()
+	c.status.SelfTest = run
+	c.touchLocked()
+	c.mu.Unlock()
+	if err != nil {
+		return "could not run: " + err.Error()
+	}
+	if res.Failures != 0 {
+		for _, line := range strings.Split(res.Output, "\n") {
+			if strings.Contains(line, "FAIL") {
+				c.log.Error("self-test", "check", strings.TrimSpace(line))
+			}
+		}
+		return fmt.Sprintf("%d failure(s)", res.Failures)
+	}
+	c.log.Info("self-test passed", "duration", res.Duration.Round(time.Second))
+	c.info("self-test of " + img + " passed in " + res.Duration.Round(time.Second).String())
+	return ""
+}
+
+// registerScaleSet calls ensureScaleSet until it succeeds. GitHub or the network may be down when the
+// controller starts (e.g. right after a host reboot); that must not stop it for good.
+func (c *Controller) registerScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
+	c.setPhase("connecting", "")
+	backoff := 5 * time.Second
+	for {
+		ss, err := c.ensureScaleSet(ctx)
+		if err == nil {
+			return ss, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		c.log.Error("registering the scale set failed; retrying", "error", err, "in", backoff)
+		c.setPhase("reconnecting", err.Error())
+		c.event(Event{Level: "error", Text: "registering the scale set failed (" + err.Error() + "); retrying in " + backoff.String()})
+		if !sleep(ctx, backoff) {
+			return nil, ctx.Err()
+		}
+		backoff = min(backoff*2, 2*time.Minute)
+	}
+}
+
+// sleep waits for d; it reports false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // ensureScaleSet reuses the scale set if it exists with the configured labels. Labels can't be
-// changed on an existing scale set (actions/scaleset#140), so a label change recreates it. The
-// controller has no runners at this point, and queued jobs wait for the new scale set.
+// changed on an existing scale set (actions/scaleset#140), so a label change recreates it, once
+// the jobs still running on it are done; queued jobs wait for the new scale set.
 func (c *Controller) ensureScaleSet(ctx context.Context) (*scaleset.RunnerScaleSet, error) {
 	groupID := 1
 	if !strings.EqualFold(c.cfg.RunnerGroup, scaleset.DefaultRunnerGroup) {
@@ -256,6 +334,9 @@ func (c *Controller) ensureScaleSet(ctx context.Context) (*scaleset.RunnerScaleS
 			return existing, nil
 		}
 		c.log.Warn("scale set labels changed; recreating it", "name", existing.Name, "had", labelNames(existing.Labels), "want", c.cfg.Labels)
+		if err := c.drain(ctx); err != nil {
+			return nil, err
+		}
 		if err := c.gh.DeleteRunnerScaleSet(ctx, existing.ID); err != nil {
 			return nil, fmt.Errorf("delete scale set to change its labels: %w", err)
 		}
@@ -308,10 +389,8 @@ func (c *Controller) listen(ctx context.Context, scaleSetID int) error {
 		c.log.Error("listener stopped; reconnecting", "error", err, "in", backoff)
 		c.setPhase("reconnecting", err.Error())
 		c.event(Event{Level: "error", Text: "lost the GitHub connection (" + err.Error() + "); retrying in " + backoff.String()})
-		select {
-		case <-ctx.Done():
+		if !sleep(ctx, backoff) {
 			return ctx.Err()
-		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, 2*time.Minute)
 	}
@@ -358,7 +437,16 @@ func (s *scaler) Scale(ctx context.Context, msg *scaleset.RunnerScaleSetMessage)
 			c.mu.Unlock()
 		}
 	}
-	return c.reconcile(ctx)
+	// A runner that can't be started must not fail the message: the listener would drop the GitHub
+	// session and get the same message again, recording its completed jobs twice. The next poll (at
+	// most about a minute away) tries again.
+	if err := c.reconcile(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		c.log.Error("start runners; will retry", "error", err)
+	}
+	return nil
 }
 
 // reconcile starts runners until there is one per assigned job (up to MaxRunners).
@@ -377,6 +465,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 		name := c.cfg.ScaleSetName + "-" + randomHex(4)
 		jit, err := c.gh.GenerateJitRunnerConfig(ctx, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name, WorkFolder: "_work"}, ssID)
 		if err != nil {
+			c.event(Event{Level: "error", Text: "registering a new runner with GitHub failed (will retry): " + err.Error()})
 			return fmt.Errorf("generate JIT config: %w", err)
 		}
 		// Track the runner before its container exists, so the reaper never sees an untracked new runner.
@@ -497,7 +586,7 @@ func (c *Controller) jobStarted(j *scaleset.JobStarted) {
 	}
 	c.touchLocked()
 	c.mu.Unlock()
-	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", nonNeg(job.Assigned.Sub(job.Queued)).Round(time.Second))
+	c.log.Info("job started", "repo", job.Repo, "job", job.Name, "runner", j.RunnerName, "waited", between(job.Queued, job.Assigned))
 	c.event(Event{Runner: j.RunnerName, URL: job.URL, Text: job.Repo + " · " + job.Name + " started on " + j.RunnerName})
 }
 
@@ -524,10 +613,10 @@ func (c *Controller) jobCompleted(ctx context.Context, j *scaleset.JobCompleted)
 	c.touchLocked()
 	c.mu.Unlock()
 	c.log.Info("job completed", "repo", job.Repo, "job", job.Name, "result", job.Result, "runner", j.RunnerName,
-		"duration", nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second))
+		"duration", between(job.Assigned, job.Finished))
 	ran := ""
 	if !job.Assigned.IsZero() {
-		ran = " in " + nonNeg(job.Finished.Sub(job.Assigned)).Round(time.Second).String()
+		ran = " in " + between(job.Assigned, job.Finished)
 	}
 	result := job.Result
 	if result == "" {
@@ -578,6 +667,48 @@ func (c *Controller) activeRunnersLocked() int {
 	return n
 }
 
+// drainEvery is how often drain looks whether the runners' jobs have finished.
+const drainEvery = 15 * time.Second
+
+// drain waits until no runner of an earlier controller run is still working, because deleting the
+// scale set under them could break their jobs. Idle runners are removed.
+func (c *Controller) drain(ctx context.Context) error {
+	for first := true; ; first = false {
+		list, err := c.docker.List(ctx)
+		if err != nil {
+			return fmt.Errorf("list runner containers: %w", err)
+		}
+		busy := 0
+		for _, ct := range list {
+			if ct.State != "running" {
+				continue // finished; the reaper removes it
+			}
+			// GitHub refuses to unregister a runner that has a job.
+			if c.docker.RunnerBusy(ctx, ct.ID) || !c.removeRegistration(ctx, ct.RunnerName) {
+				busy++
+				continue
+			}
+			if err := c.docker.Remove(ctx, ct.ID); err != nil {
+				return fmt.Errorf("remove idle runner %s: %w", ct.RunnerName, err)
+			}
+			c.mu.Lock()
+			delete(c.runners, ct.RunnerName)
+			c.touchLocked()
+			c.mu.Unlock()
+		}
+		if busy == 0 {
+			return nil
+		}
+		if first {
+			c.warn(fmt.Sprintf("the labels changed: waiting for %d running job(s) before recreating the scale set; new jobs wait", busy))
+		}
+		c.setPhase("draining", "")
+		if !sleep(ctx, drainEvery) {
+			return ctx.Err()
+		}
+	}
+}
+
 // reapLoop removes runner containers that exited or never got a job, and their registrations.
 func (c *Controller) reapLoop(ctx context.Context) {
 	t := time.NewTicker(c.cfg.ReapEvery)
@@ -618,6 +749,7 @@ func (c *Controller) reap(ctx context.Context) error {
 		surplus := c.activeRunnersLocked() > want
 		c.mu.Unlock()
 		var reason string
+		idle := false
 		switch {
 		case !known:
 			reason = "not tracked by this controller"
@@ -628,8 +760,13 @@ func (c *Controller) reap(ctx context.Context) error {
 		case ct.State == "exited" || ct.State == "dead":
 			reason = "container " + ct.State
 		case !hasJob && surplus && time.Since(started) > idleRunnerTimeout && !c.docker.RunnerBusy(ctx, ct.ID):
-			reason = "idle without a job"
+			reason, idle = "idle without a job", true
 		default:
+			continue
+		}
+		// Unregister an idle runner before removing it: GitHub refuses while it has a job, so one
+		// that was assigned a job just now is left alone.
+		if idle && !c.removeRegistration(ctx, ct.RunnerName) {
 			continue
 		}
 		c.log.Info("removing runner", "runner", ct.RunnerName, "reason", reason)
@@ -639,7 +776,7 @@ func (c *Controller) reap(ctx context.Context) error {
 			continue
 		}
 		// A runner that finished a job unregisters itself; anything else may still be registered.
-		if !hasJob {
+		if !hasJob && !idle {
 			c.removeRegistration(ctx, ct.RunnerName)
 		}
 		c.mu.Lock()
@@ -713,23 +850,25 @@ func (c *Controller) adoptRunners(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) removeRegistration(ctx context.Context, name string) {
+// removeRegistration unregisters a runner from GitHub; it reports whether it is unregistered now.
+func (c *Controller) removeRegistration(ctx context.Context, name string) bool {
 	if name == "" {
-		return
+		return true
 	}
 	ref, err := c.gh.GetRunnerByName(ctx, name)
 	if err != nil {
 		c.log.Warn("look up runner registration", "runner", name, "error", err)
-		return
+		return false
 	}
 	if ref == nil {
-		return
+		return true
 	}
 	if err := c.gh.RemoveRunner(ctx, int64(ref.ID)); err != nil {
 		c.log.Warn("remove runner registration", "runner", name, "error", err)
-		return
+		return false
 	}
 	c.log.Info("removed runner registration", "runner", name)
+	return true
 }
 
 // Snapshot returns a copy of the current state for the status page.
@@ -791,7 +930,13 @@ func workflowName(ref string) string {
 	return ref
 }
 
-func nonNeg(d time.Duration) time.Duration { return max(d, 0) }
+// between formats the time from a to b ("unknown" if either is unset).
+func between(a, b time.Time) string {
+	if a.IsZero() || b.IsZero() {
+		return "unknown"
+	}
+	return max(b.Sub(a), 0).Round(time.Second).String()
+}
 
 func randomHex(n int) string {
 	b := make([]byte, n)

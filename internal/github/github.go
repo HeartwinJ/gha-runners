@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -26,6 +27,8 @@ type Client struct {
 	installationID int64
 	key            *rsa.PrivateKey
 	http           *http.Client
+
+	calls atomic.Int64
 
 	mu      sync.Mutex
 	token   string
@@ -209,7 +212,11 @@ func (c *Client) installationToken(ctx context.Context) (string, error) {
 
 var tokenPattern = regexp.MustCompile(`gh[a-z]_[A-Za-z0-9_]+`)
 
+// Calls is the number of API requests made so far.
+func (c *Client) Calls() int64 { return c.calls.Load() }
+
 func (c *Client) do(req *http.Request, want int, into any) error {
+	c.calls.Add(1)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

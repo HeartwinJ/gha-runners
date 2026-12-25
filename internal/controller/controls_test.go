@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"testing"
 	"time"
 
@@ -48,6 +49,35 @@ func TestControlsPersist(t *testing.T) {
 	_ = c2.SetPaused(false)
 	if got := c2.maxRunnersLocked(); got != 3 {
 		t.Fatalf("resumed max = %d, want 3", got)
+	}
+}
+
+// A runner that can't be started must not fail the message, or GitHub delivers it again and its
+// completed jobs are recorded twice.
+func TestScaleSurvivesStartFailure(t *testing.T) {
+	c := testController(t)
+	c.cfg.ScaleSetName = "gha-runners"
+	gh, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		GitHubConfigURL: "https://127.0.0.1:1/acme", PersonalAccessToken: "x",
+	}, scaleset.WithRetry(scaleset.RetryConfig{
+		ShouldRetry: func(context.Context, *http.Response, error) (bool, error) { return false, nil },
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.gh = gh
+	msg := &scaleset.RunnerScaleSetMessage{
+		Statistics:           &scaleset.RunnerScaleSetStatistic{TotalAssignedJobs: 1},
+		JobCompletedMessages: []*scaleset.JobCompleted{{RunnerName: "gone", Result: "succeeded"}},
+	}
+	if err := (&scaler{c: c}).Scale(context.Background(), msg); err != nil {
+		t.Fatalf("Scale failed the message: %v", err)
+	}
+	if len(c.jobs) != 1 || len(c.runners) != 0 {
+		t.Fatalf("jobs %d, runners %d; want 1 and 0", len(c.jobs), len(c.runners))
+	}
+	if c.events[0].Level != "error" {
+		t.Fatalf("the failure is not in the activity log: %+v", c.events[0])
 	}
 }
 

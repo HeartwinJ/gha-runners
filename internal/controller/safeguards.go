@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"syscall"
 	"time"
 
@@ -49,7 +51,6 @@ func (c *Controller) updateDisk() {
 	}
 }
 
-// diskLow reports whether new runners must not start.
 // diskEvery is how often free disk space is measured (cheap: one statfs).
 const diskEvery = 15 * time.Second
 
@@ -69,6 +70,14 @@ func (c *Controller) diskLoop(ctx context.Context) {
 // queueRecheckMin limits early queue checks (each costs a few GitHub API calls per repository).
 const queueRecheckMin = 30 * time.Second
 
+// queueCallsPerHour caps what queue checks use of GitHub's API limit (at least 5000 calls an hour).
+const queueCallsPerHour = 2000
+
+// queueCheckPause is the least time between two queue checks when one takes this many API calls.
+func queueCheckPause(calls int64) time.Duration {
+	return max(queueRecheckMin, time.Duration(calls)*time.Hour/queueCallsPerHour)
+}
+
 // requestQueueCheck asks watchQueue to look at the queue soon (a job appeared, started or finished).
 func (c *Controller) requestQueueCheck() {
 	select {
@@ -77,6 +86,7 @@ func (c *Controller) requestQueueCheck() {
 	}
 }
 
+// diskLow reports whether new runners must not start.
 func (c *Controller) diskLow() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -110,6 +120,7 @@ func (c *Controller) watchQueue(ctx context.Context) {
 	t := time.NewTicker(c.cfg.CheckEvery)
 	defer t.Stop()
 	for {
+		callsBefore := c.rest.Calls()
 		jobs, err := c.rest.QueuedJobs(ctx, c.cfg.Labels)
 		if ctx.Err() != nil {
 			return
@@ -142,8 +153,8 @@ func (c *Controller) watchQueue(ctx context.Context) {
 			c.alert("warn", fmt.Sprintf("capacity: %d job(s) waiting, the longest for %s; all %d runners busy",
 				len(jobs), longest.Round(time.Minute), maxRunners))
 		}
-		for id := range alerted {
-			if !seen[id] {
+		for id := range alerted { // forget jobs that left the queue; a failed check says nothing about them
+			if err == nil && !seen[id] {
 				delete(alerted, id)
 			}
 		}
@@ -167,19 +178,15 @@ func (c *Controller) watchQueue(ctx context.Context) {
 		} else if hadError {
 			c.info("checking GitHub's job queue works again")
 		}
-		checked := time.Now()
+		checked, pause := time.Now(), queueCheckPause(c.rest.Calls()-callsBefore)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		case <-c.queueRecheck:
-			if d := queueRecheckMin - time.Since(checked); d > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(d):
-				}
-			}
+		}
+		if d := pause - time.Since(checked); d > 0 && !sleep(ctx, d) {
+			return
 		}
 	}
 }
@@ -193,19 +200,22 @@ func (c *Controller) alert(level, msg string) {
 		return
 	}
 	text := "gha-runners: " + msg
+	if r := []rune(text); len(r) > maxAlertText {
+		text = string(r[:maxAlertText]) + "…"
+	}
 	body, _ := json.Marshal(map[string]string{"text": text, "content": text})
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.AlertWebhook, bytes.NewReader(body))
 		if err != nil {
-			c.log.Error("alert webhook", "error", err)
+			c.log.Error("alert webhook", "error", withoutURL(err))
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			c.log.Error("alert webhook", "error", err)
+			c.log.Error("alert webhook", "error", withoutURL(err))
 			return
 		}
 		_ = resp.Body.Close()
@@ -213,6 +223,18 @@ func (c *Controller) alert(level, msg string) {
 			c.log.Error("alert webhook", "status", resp.Status)
 		}
 	}()
+}
+
+// maxAlertText keeps alerts under Discord's 2000-character limit (longer messages are refused).
+const maxAlertText = 1900
+
+// withoutURL strips the URL from an HTTP client error: a webhook's URL is its secret.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 func gib(b int64) string { return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30)) }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -100,8 +101,43 @@ func TestLoginRateLimit(t *testing.T) {
 		post(t, srv, "/login", url.Values{"password": {"wrong"}}, nil, true)
 	}
 	resp := post(t, srv, "/login", url.Values{"password": {testPassword}}, nil, true)
-	if !strings.Contains(resp.Header.Get("Location"), "Too+many") {
+	if !strings.Contains(resp.Header.Get("Location"), "error=wait") {
 		t.Fatalf("correct password accepted during lockout: %s", resp.Header.Get("Location"))
+	}
+}
+
+// A made-up CF-Connecting-IP per attempt must not get around the limit.
+func TestLoginRateLimitPerPeer(t *testing.T) {
+	s := &server{failures: map[string][]time.Time{}}
+	req := func(i int) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/login", nil)
+		r.Header.Set("CF-Connecting-IP", fmt.Sprintf("192.0.2.%d", i))
+		return r
+	}
+	for i := range maxPeerFailures {
+		if s.tooManyFailures(req(i)) {
+			t.Fatalf("locked out after %d failures from different clients", i)
+		}
+		s.recordFailure(req(i))
+	}
+	if !s.tooManyFailures(req(200)) {
+		t.Fatal("spoofed client addresses are not limited")
+	}
+	for k := range s.failures { // the window passes
+		s.failures[k] = []time.Time{time.Now().Add(-2 * failureWindow)}
+	}
+	if s.tooManyFailures(req(200)) || len(s.failures) != 0 {
+		t.Fatalf("old failures kept: %d", len(s.failures))
+	}
+}
+
+func TestLoginErrorText(t *testing.T) {
+	srv, _ := newTestServer(t)
+	if _, body := get(t, srv, "/login?error=password", nil); !strings.Contains(body, "Wrong password.") {
+		t.Fatal("known error not shown")
+	}
+	if _, body := get(t, srv, "/login?error=Call+555", nil); strings.Contains(body, "555") {
+		t.Fatal("login page shows text from the URL")
 	}
 }
 
@@ -352,6 +388,9 @@ func TestView(t *testing.T) {
 	}
 	if h := buildView(controller.Status{Phase: "running", Capacity: controller.Capacity{Limit: 2}}, now).Health; h.Level != "ok" || len(h.Reasons) != 0 {
 		t.Errorf("healthy: %+v", h)
+	}
+	if h := buildView(controller.Status{Phase: "self-test-failed", Problem: "2 failure(s)"}, now).Health; h.Level != "error" || !strings.Contains(h.Reasons[0].Detail, "2 failure(s)") {
+		t.Errorf("failed self-test: %+v", h)
 	}
 	if d := summarize(nil, now); d.SuccessPct != -1 {
 		t.Errorf("no jobs: success %d", d.SuccessPct)

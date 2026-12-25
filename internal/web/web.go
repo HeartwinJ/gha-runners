@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +26,11 @@ const (
 	cookieName = "gha_runners_session"
 	sessionTTL = 12 * time.Hour
 	// Failed logins allowed per client per window before it is told to wait.
-	maxFailures   = 5
-	failureWindow = time.Minute
+	maxFailures = 5
+	// The same per network peer, whatever client address its headers claim: CF-Connecting-IP can be
+	// made up by anyone who reaches the controller directly. Behind the tunnel all clients share it.
+	maxPeerFailures = 30
+	failureWindow   = time.Minute
 )
 
 type server struct {
@@ -126,11 +130,17 @@ func secure(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
-// clientIP identifies a client for login rate limiting (Cloudflare's header when behind the tunnel).
+// clientIP identifies a client for login rate limiting and the log (Cloudflare's header when behind
+// the tunnel; not trustworthy otherwise, see maxPeerFailures).
 func clientIP(r *http.Request) string {
 	if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
 		return ip
 	}
+	return peerIP(r)
+}
+
+// peerIP is the address the connection comes from.
+func peerIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -138,26 +148,34 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-// tooManyFailures reports whether the client must wait; record adds a failure first.
-func (s *server) tooManyFailures(ip string, record bool) bool {
+// tooManyFailures reports whether the client must wait before trying a password again.
+func (s *server) tooManyFailures(r *http.Request) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	var recent []time.Time
-	for _, t := range s.failures[ip] {
-		if now.Sub(t) < failureWindow {
-			recent = append(recent, t)
+	s.dropOldFailures()
+	return len(s.failures["client "+clientIP(r)]) >= maxFailures || len(s.failures["peer "+peerIP(r)]) >= maxPeerFailures
+}
+
+// recordFailure counts a wrong password.
+func (s *server) recordFailure(r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropOldFailures()
+	for _, k := range []string{"client " + clientIP(r), "peer " + peerIP(r)} {
+		s.failures[k] = append(s.failures[k], time.Now())
+	}
+}
+
+// dropOldFailures forgets failures outside the window, for all clients. Caller holds s.mu.
+func (s *server) dropOldFailures() {
+	for k, ts := range s.failures {
+		ts = slices.DeleteFunc(ts, func(t time.Time) bool { return time.Since(t) >= failureWindow })
+		if len(ts) == 0 {
+			delete(s.failures, k)
+		} else {
+			s.failures[k] = ts
 		}
 	}
-	if record {
-		recent = append(recent, now)
-	}
-	if len(recent) == 0 {
-		delete(s.failures, ip)
-	} else {
-		s.failures[ip] = recent
-	}
-	return len(recent) >= maxFailures
 }
 
 // sameOrigin rejects cross-site form posts (in addition to the SameSite=Strict cookie).
@@ -221,11 +239,10 @@ func (s *server) api(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		ip := clientIP(r)
 		_, pw, ok := r.BasicAuth()
-		if !ok || s.tooManyFailures(ip, false) || !s.passwordOK(pw) {
+		if !ok || s.tooManyFailures(r) || !s.passwordOK(pw) {
 			if ok {
-				s.tooManyFailures(ip, true)
+				s.recordFailure(r)
 			}
 			w.Header().Set("WWW-Authenticate", `Basic realm="gha-runners", charset="UTF-8"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -239,29 +256,34 @@ func (s *server) api(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// loginErrors are the messages /login?error=<key> can show (never text from the URL itself).
+var loginErrors = map[string]string{
+	"password": "Wrong password.",
+	"wait":     "Too many attempts; wait a minute.",
+}
+
 func (s *server) loginPage(w http.ResponseWriter, r *http.Request) {
 	if s.sessionOK(r) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	s.render(w, "login", map[string]any{"Error": r.URL.Query().Get("error")})
+	s.render(w, "login", map[string]any{"Error": loginErrors[r.URL.Query().Get("error")]})
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
 	if !sameOrigin(r) {
 		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}
-	if s.tooManyFailures(ip, false) {
-		http.Redirect(w, r, "/login?error=Too+many+attempts%3B+wait+a+minute.", http.StatusSeeOther)
+	if s.tooManyFailures(r) {
+		http.Redirect(w, r, "/login?error=wait", http.StatusSeeOther)
 		return
 	}
 	if !s.passwordOK(r.PostFormValue("password")) {
-		s.tooManyFailures(ip, true)
-		s.log.Warn("failed login", "client", ip)
+		s.recordFailure(r)
+		s.log.Warn("failed login", "client", clientIP(r), "peer", peerIP(r))
 		time.Sleep(500 * time.Millisecond)
-		http.Redirect(w, r, "/login?error=Wrong+password.", http.StatusSeeOther)
+		http.Redirect(w, r, "/login?error=password", http.StatusSeeOther)
 		return
 	}
 	exp := time.Now().Add(sessionTTL).Unix()
@@ -279,8 +301,8 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 	st := s.c.Snapshot()
-	if st.Phase == "stopped" {
-		http.Error(w, st.Phase+": "+st.Problem, http.StatusServiceUnavailable)
+	if st.Phase == "stopped" || st.Phase == "self-test-failed" { // why is only shown after signing in
+		http.Error(w, st.Phase, http.StatusServiceUnavailable)
 		return
 	}
 	_, _ = w.Write([]byte(st.Phase + "\n"))

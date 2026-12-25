@@ -9,10 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/pkg/stdcopy"
@@ -22,6 +22,9 @@ import (
 
 // LabelRunnerVersion is set on runner images to the actions/runner version they contain.
 const LabelRunnerVersion = "io.gha-runners.runner-version"
+
+// buildDirPrefix starts the names of build context directories in the state volume.
+const buildDirPrefix = "build-"
 
 // ImageRunnerVersion returns the actions/runner version of an image ("" if unknown) and whether the
 // image exists.
@@ -53,7 +56,7 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
 	defer cancel()
 	// Write the embedded build context into the state volume.
-	sub := "build-" + strconv.FormatInt(time.Now().Unix(), 36)
+	sub := buildDirPrefix + strconv.FormatInt(time.Now().Unix(), 36)
 	dir := filepath.Join(d.cfg.StateDir, sub)
 	defer os.RemoveAll(dir)
 	if err := fs.WalkDir(runner.Files, ".", func(p string, e fs.DirEntry, err error) error {
@@ -86,7 +89,7 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 		Image:  d.cfg.BuilderImage,
 		Cmd:    []string{"sh", "-c", builderScript, "builder", runnerVersion, ctxDir, tag},
 		Env:    []string{"DOCKER_CONFIG=/state/docker-config"},
-		Labels: map[string]string{LabelManaged: "true", LabelRole: "builder"},
+		Labels: map[string]string{LabelManaged: "true", LabelRole: roleBuilder},
 	}, &container.HostConfig{
 		Binds:  []string{"/var/run/docker.sock:/var/run/docker.sock"},
 		Mounts: []mount.Mount{{Type: mount.TypeVolume, Source: d.cfg.StateVolume, Target: "/state"}},
@@ -116,33 +119,34 @@ func (d *Docker) BuildRunnerImage(ctx context.Context, runnerVersion, tag string
 // builderScript builds in a dedicated BuildKit builder ("gha-runners", docker-container driver), so
 // its build cache is separate from the host's default builder and can be capped without touching
 // other projects' cache. The builder's config lives in the state volume (DOCKER_CONFIG); its
-// BuildKit container is stopped after each build. Args: runner version, context dir, tag.
+// BuildKit container is stopped after each build. --no-cache: with cached layers a rebuild would
+// install no package updates and return the old image, creation date included. Args: runner version, context dir, tag.
 const builderScript = `set -e
 docker buildx inspect gha-runners >/dev/null 2>&1 || docker buildx create --name gha-runners --driver docker-container >/dev/null
-docker buildx build --builder gha-runners --load --progress=plain \
+docker buildx build --builder gha-runners --no-cache --pull --load --progress=plain \
   --build-arg RUNNER_VERSION="$1" -f "$2/runner/Containerfile" -t "$3" "$2"
 docker buildx prune --builder gha-runners --force --max-used-space 4gb >/dev/null 2>&1 \
   || docker buildx prune --builder gha-runners --force --keep-storage 4gb >/dev/null 2>&1 || true
 docker buildx stop gha-runners >/dev/null 2>&1 || true`
 
+// RunnerImages lists the tags of all runner images on the host.
+func (d *Docker) RunnerImages(ctx context.Context) ([]string, error) {
+	list, err := d.api.ImageList(ctx, image.ListOptions{Filters: filters.NewArgs(
+		filters.Arg("label", LabelManaged+"=true"), filters.Arg("label", LabelRunnerVersion))})
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, img := range list {
+		out = append(out, img.RepoTags...)
+	}
+	return out, nil
+}
+
 // RemoveImage removes an image tag; errors (e.g. still in use) are returned for logging only.
 func (d *Docker) RemoveImage(ctx context.Context, ref string) error {
 	_, err := d.api.ImageRemove(ctx, ref, image.RemoveOptions{PruneChildren: true})
 	return err
-}
-
-// TailLogs returns the last n lines of a container's output.
-func (d *Docker) TailLogs(ctx context.Context, id string, n int) (string, error) {
-	rc, err := d.api.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true, Tail: strconv.Itoa(n)})
-	if err != nil {
-		return "", err
-	}
-	defer rc.Close()
-	var buf strings.Builder
-	if _, err := stdcopy.StdCopy(&buf, &buf, io.LimitReader(rc, 4<<20)); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
 }
 
 // FollowLogs streams a container's output from its last tail lines until the container stops or
@@ -176,7 +180,7 @@ func (cs closers) Close() error {
 // ReadImageFile reads one file from an image without running it (create a container, copy, remove).
 func (d *Docker) ReadImageFile(ctx context.Context, ref, path string) (string, error) {
 	created, err := d.api.ContainerCreate(ctx, &container.Config{Image: ref, Entrypoint: []string{"true"},
-		Labels: map[string]string{LabelManaged: "true", LabelRole: "inspect"}}, &container.HostConfig{NetworkMode: "none"}, nil, nil, "")
+		Labels: map[string]string{LabelManaged: "true", LabelRole: roleInspect}}, &container.HostConfig{NetworkMode: "none"}, nil, nil, "")
 	if err != nil {
 		return "", err
 	}

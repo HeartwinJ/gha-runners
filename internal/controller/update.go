@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,7 @@ func (c *Controller) updateLoop(ctx context.Context) {
 	t := time.NewTicker(c.cfg.UpdateEvery)
 	defer t.Stop()
 	for {
+		c.removeOldImages(ctx)
 		// A new release, or the active image is older than RebuildEvery (OS package updates).
 		force := false
 		if created, ok := c.docker.ImageCreated(ctx, c.activeImage()); ok && time.Since(created) > c.cfg.RebuildEvery {
@@ -133,16 +135,21 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	if !force && current != "" && newerOrEqual(current, latest) {
 		return
 	}
+	// Never go back to an older version than the runners have (a newer one may be configured).
+	target := latest
+	if newerOrEqual(current, latest) {
+		target = current
+	}
 	old := c.activeImage()
 	// A unique tag per build: never retag the image running runners use.
-	tag := imageRepo(old) + ":" + latest + "-" + time.Now().UTC().Format("20060102-1504")
-	if force && newerOrEqual(current, latest) {
+	tag := imageRepo(old) + ":" + target + "-" + time.Now().UTC().Format("20060102-1504")
+	if target == current {
 		c.alert("info", "rebuilding the runner image for OS package updates: "+tag)
 	} else {
 		c.alert("info", "actions/runner "+latest+" released (runners have "+orUnknown(current)+"); building "+tag)
 	}
 	c.setStage("building " + tag)
-	if out, err := c.docker.BuildRunnerImage(ctx, latest, tag); err != nil {
+	if out, err := c.docker.BuildRunnerImage(ctx, target, tag); err != nil {
 		c.log.Error("runner image build", "output", lastLines(out, 30))
 		c.alert("error", "runner image "+tag+" failed to build; runners stay on "+old+": "+err.Error())
 		c.finishUpdate("build of "+tag+" failed: "+err.Error(), nil, true)
@@ -164,22 +171,52 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 		_ = c.docker.RemoveImage(context.WithoutCancel(ctx), tag)
 		return
 	}
-	if err := os.WriteFile(filepath.Join(c.cfg.StateDir, activeImageFile), []byte(tag+"\n"), 0o644); err != nil {
+	if err := writeFile(filepath.Join(c.cfg.StateDir, activeImageFile), []byte(tag+"\n")); err != nil {
 		c.log.Warn("remember active image", "error", err)
 	}
 	c.mu.Lock()
 	c.image = tag
 	c.status.Image = tag
 	c.status.SelfTest = run
-	c.update.RunnerVersion = latest
+	c.update.RunnerVersion = target
 	c.mu.Unlock()
-	c.finishUpdate("updated to "+latest, nil, false)
-	c.alert("info", "runners now use "+tag+" (actions/runner "+latest+", self-test passed)")
-	// Drop the previous auto-built image (never the configured one); fails harmlessly while in use.
-	if old != c.cfg.Image && old != tag {
-		if err := c.docker.RemoveImage(context.WithoutCancel(ctx), old); err != nil {
-			c.log.Info("previous runner image not removed", "image", old, "error", err)
+	c.finishUpdate("updated to "+target, nil, false)
+	c.alert("info", "runners now use "+tag+" (actions/runner "+target+", self-test passed)")
+	c.removeOldImages(ctx)
+}
+
+// autoBuiltTag matches the tags checkUpdate gives its images (<version>-<date>-<time>).
+var autoBuiltTag = regexp.MustCompile(`^[0-9]+(\.[0-9]+)+-[0-9]{8}-[0-9]{4}$`)
+
+// oldImages picks the images earlier updates built that are no longer the active one. It never
+// picks the configured image or a tag the controller didn't make.
+func oldImages(refs []string, configured, active string) []string {
+	var out []string
+	for _, ref := range refs {
+		repo := imageRepo(ref)
+		if ref == configured || ref == active || repo != imageRepo(configured) ||
+			!autoBuiltTag.MatchString(strings.TrimPrefix(ref[len(repo):], ":")) {
+			continue
 		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+// removeOldImages drops superseded auto-built images (several GB each). Docker refuses while a
+// runner still uses one, so this runs again at every update check.
+func (c *Controller) removeOldImages(ctx context.Context) {
+	refs, err := c.docker.RunnerImages(ctx)
+	if err != nil {
+		c.log.Warn("list runner images", "error", err)
+		return
+	}
+	for _, ref := range oldImages(refs, c.cfg.Image, c.activeImage()) {
+		if err := c.docker.RemoveImage(ctx, ref); err != nil {
+			c.log.Info("old runner image not removed yet", "image", ref, "error", err)
+			continue
+		}
+		c.log.Info("removed old runner image", "image", ref)
 	}
 }
 

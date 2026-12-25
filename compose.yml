@@ -79,7 +79,7 @@ services:
     ports:
       # Status page on the host's loopback only; use the tunnel profile to reach it from outside.
       - 127.0.0.1:${GHA_RUNNERS_UI_PORT:-8480}:8080
-    networks: [gha-runners]
+    networks: [control]
     mem_limit: 256m
     logging: &logging
       driver: json-file
@@ -135,11 +135,14 @@ services:
     environment:
       TUNNEL_TOKEN: ${GHA_RUNNERS_CLOUDFLARE_TUNNEL_TOKEN:-}
     depends_on: [controller]
-    networks: [gha-runners]
+    networks: [control]
     mem_limit: 128m
     logging: *logging
 
 networks:
+  # The controller and the tunnel only: jobs must not be able to reach the web UI and API.
+  control:
+    name: gha-runners-control
   # Runner containers join this network too. Its subnet must stay outside 172.16.0.0/12 and
   # 192.168.0.0/16, which Docker uses for networks inside runners.
   gha-runners:

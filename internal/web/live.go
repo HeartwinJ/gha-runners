@@ -182,6 +182,8 @@ func (s *server) runnerLogs(w http.ResponseWriter, r *http.Request) {
 	}()
 	beat := time.NewTicker(heartbeat)
 	defer beat.Stop()
+	expires := time.NewTimer(time.Until(s.sessionExpiry(r)))
+	defer expires.Stop()
 	var batch []string
 	flush := func() bool {
 		if len(batch) == 0 {
@@ -194,6 +196,9 @@ func (s *server) runnerLogs(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-expires.C:
+			end("Signed out: the session expired.")
 			return
 		case <-beat.C:
 			if _, err := w.Write([]byte(": ping\n\n")); err != nil || rc.Flush() != nil {

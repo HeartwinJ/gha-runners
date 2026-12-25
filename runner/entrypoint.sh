@@ -144,7 +144,8 @@ YML
     local var=$1 host=$2 img=$3 repo=$4
     [ -n "$host" ] || { skip "mirror for ${img%%/*} ($var not configured)"; return; }
     if ! curl -fs -m 3 -o /dev/null "http://$host/v2/"; then bad "mirror $host ($var) not reachable"; return; fi
-    if timeout 120 docker pull -q "$img" >/dev/null 2>&1 && curl -fs -m 3 "http://$host/v2/_catalog" | grep -q "\"$repo\""
+    # The catalog comes in pages of 100: start just before the repository instead of at the first one.
+    if timeout 120 docker pull -q "$img" >/dev/null 2>&1 && curl -fs -m 3 "http://$host/v2/_catalog?n=100&last=${repo%?}" | grep "\"$repo\"" >/dev/null
     then ok "pull $img served by mirror $host"; else bad "pull $img via mirror $host"; fi
   }
   check_mirror GHA_RUNNERS_MIRROR_DOCKER "${GHA_RUNNERS_MIRROR_DOCKER:-}" docker.io/library/hello-world:latest library/hello-world
