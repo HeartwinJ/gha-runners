@@ -246,6 +246,9 @@ func judge(st controller.Status, v view) health {
 	case "self-test":
 		add("info", "Self-testing the runner image", "Runners start once it passes.")
 	}
+	if st.ImageMissing {
+		add("error", "Runner image missing", st.Image+" was deleted from the host. No new runners start until it is replaced, which is tried automatically.")
+	}
 	if v.Disk.Low {
 		add("error", "Disk low", fmt.Sprintf("%s free, minimum %s. No new runners start; jobs wait in the queue.", gib(v.Disk.Free), gib(v.Disk.Min)))
 	}

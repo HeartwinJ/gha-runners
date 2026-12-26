@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
+	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 
 	"github.com/HeartwinJ/gha-runners/runner"
@@ -37,6 +38,53 @@ func (d *Docker) ImageRunnerVersion(ctx context.Context, ref string) (string, bo
 		return "", true
 	}
 	return img.Config.Labels[LabelRunnerVersion], true
+}
+
+// ImageMissing reports whether an image is certainly not on the host (false if Docker can't tell).
+func (d *Docker) ImageMissing(ctx context.Context, ref string) bool {
+	_, err := d.api.ImageInspect(ctx, ref)
+	return dockerclient.IsErrNotFound(err)
+}
+
+// KeepImage holds an image with a container that is never started, because `docker image prune -a`
+// deletes images no container uses. It then drops the containers that held other images.
+func (d *Docker) KeepImage(ctx context.Context, ref string) error {
+	img, err := d.api.ImageInspect(ctx, ref)
+	if err != nil {
+		return err
+	}
+	holds := img.ID + " " + ref // the ID too: a redeploy can move the tag to a new image
+	list, err := d.api.ContainerList(ctx, container.ListOptions{All: true, Filters: filters.NewArgs(
+		filters.Arg("label", LabelManaged+"=true"),
+		filters.Arg("label", LabelRole+"="+roleKeep),
+		filters.Arg("label", LabelScaleSet+"="+d.cfg.ScaleSetName))})
+	if err != nil {
+		return err
+	}
+	held := false
+	var stale []string
+	for _, ct := range list {
+		if !held && ct.Labels[LabelKeeps] == holds {
+			held = true
+		} else {
+			stale = append(stale, ct.ID)
+		}
+	}
+	if !held {
+		labels := d.labels(roleKeep, "")
+		labels[LabelKeeps] = holds
+		if _, err := d.api.ContainerCreate(ctx, &container.Config{Image: ref, Entrypoint: []string{"true"}, Labels: labels},
+			&container.HostConfig{NetworkMode: "none"}, nil, nil,
+			d.cfg.ScaleSetName+"-keep-image-"+strconv.FormatInt(time.Now().UnixNano(), 36)); err != nil {
+			return err
+		}
+	}
+	for _, id := range stale {
+		if err := d.Remove(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ImageCreated returns when an image was built.

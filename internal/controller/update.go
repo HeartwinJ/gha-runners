@@ -96,6 +96,10 @@ func (c *Controller) updateLoop(ctx context.Context) {
 // RequestRebuild asks the update loop to rebuild and self-test the runner image now. It reports
 // false if auto-update is off or a rebuild is already pending.
 func (c *Controller) RequestRebuild() bool {
+	return c.requestRebuild("requested from the web UI")
+}
+
+func (c *Controller) requestRebuild(why string) bool {
 	if !c.cfg.AutoUpdate {
 		return false
 	}
@@ -105,7 +109,7 @@ func (c *Controller) RequestRebuild() bool {
 		c.update.Pending = len(c.rebuildNow) > 0 // the update loop may already have taken it
 		c.touchLocked()
 		c.mu.Unlock()
-		c.info("runner image rebuild requested from the web UI")
+		c.info("runner image rebuild pending: " + why)
 		return true
 	default:
 		return false
@@ -182,6 +186,7 @@ func (c *Controller) checkUpdate(ctx context.Context, force bool) {
 	c.mu.Unlock()
 	c.finishUpdate("updated to "+target, nil, false)
 	c.alert("info", "runners now use "+tag+" (actions/runner "+target+", self-test passed)")
+	c.keepActive(ctx) // before the cleanup: it releases the old image
 	c.removeOldImages(ctx)
 }
 
