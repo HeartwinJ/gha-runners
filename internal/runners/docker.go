@@ -29,11 +29,13 @@ const (
 	LabelRole     = "io.gha-runners.role"
 	LabelScaleSet = "io.gha-runners.scale-set"
 	LabelRunner   = "io.gha-runners.runner-name"
+	LabelKeeps    = "io.gha-runners.keeps-image" // image ID and tag a keeper container holds
 
 	roleRunner   = "runner"
 	roleSelfTest = "self-test"
 	roleBuilder  = "builder"
 	roleInspect  = "inspect"
+	roleKeep     = "keep-image"
 )
 
 // Docker wraps the Docker API for runner containers.

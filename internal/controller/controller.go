@@ -45,8 +45,11 @@ type Controller struct {
 	queuedAt      map[string]queuedTime // by job key: when the job was queued (see noteQueued)
 	safe          Safeguards
 	image         string // runner image new runners start from
+	missingImage  string // the image last found missing (see imageMissingLocked)
 	update        UpdateStatus
 	rebuildNow    chan struct{}
+	imageCheck    chan struct{} // asks imageLoop for an early check
+	keepMu        sync.Mutex    // serializes keepActive
 	settings      Settings
 	listener      *listener.Listener
 	historyWrites int
@@ -99,16 +102,18 @@ type Status struct {
 	Paused     bool
 	Capacity   Capacity
 	Image      string
-	SelfTest   *SelfTestRun // of the active image (nil: not run)
-	Stats      scaleset.RunnerScaleSetStatistic
-	StatsAt    time.Time // when GitHub last sent Stats
-	Runners    []Runner
-	Jobs       []Job
-	Events     []Event
-	Safeguards Safeguards
-	Update     UpdateStatus
-	Since      time.Time
-	Version    string
+	// The active image was deleted from the host; no runners start until it is replaced.
+	ImageMissing bool
+	SelfTest     *SelfTestRun // of the active image (nil: not run)
+	Stats        scaleset.RunnerScaleSetStatistic
+	StatsAt      time.Time // when GitHub last sent Stats
+	Runners      []Runner
+	Jobs         []Job
+	Events       []Event
+	Safeguards   Safeguards
+	Update       UpdateStatus
+	Since        time.Time
+	Version      string
 }
 
 // Capacity describes the runner limit independent of pausing.
@@ -144,7 +149,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Controller, error) {
 	return &Controller{
 		cfg: cfg, log: log, docker: d, gh: gh, rest: rest,
 		safe:    Safeguards{DiskFree: -1, MinFreeDisk: cfg.MinFreeDisk, StuckAfter: cfg.StuckAfter},
-		runners: map[string]*Runner{}, queuedAt: map[string]queuedTime{}, rebuildNow: make(chan struct{}, 1),
+		runners: map[string]*Runner{}, queuedAt: map[string]queuedTime{}, rebuildNow: make(chan struct{}, 1), imageCheck: make(chan struct{}, 1),
 		queueRecheck: make(chan struct{}, 1), changed: make(chan struct{}),
 		status: Status{Phase: "starting", ScaleSet: cfg.ScaleSetName, Labels: cfg.Labels,
 			MaxRunners: cfg.MaxRunners, Image: cfg.Image, Since: time.Now(), Version: Version},
@@ -174,6 +179,7 @@ func (c *Controller) run(ctx context.Context) error {
 	if err := c.docker.Preflight(ctx, c.activeImage()); err != nil {
 		return err
 	}
+	c.keepActive(ctx)
 	if err := c.docker.CleanupHelpers(ctx); err != nil {
 		return fmt.Errorf("remove old helper containers: %w", err)
 	}
@@ -204,6 +210,7 @@ func (c *Controller) run(ctx context.Context) error {
 	go c.reapLoop(ctx)
 	go c.watchQueue(ctx)
 	go c.updateLoop(ctx)
+	go c.imageLoop(ctx)
 	return c.listen(ctx, ss.ID)
 }
 
@@ -456,8 +463,11 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	if c.lastStats != nil {
 		want = min(c.maxRunnersLocked(), c.lastStats.TotalAssignedJobs)
 	}
-	ssID := c.scaleSetID
+	ssID, imageMissing := c.scaleSetID, c.imageMissingLocked()
 	c.mu.Unlock()
+	if have < want && imageMissing {
+		return nil // jobs wait in the queue until imageLoop has replaced the image
+	}
 	if have < want && c.diskLow() {
 		return nil // jobs wait in the queue until disk space is freed (alerted by updateDisk)
 	}
@@ -482,6 +492,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 			c.mu.Unlock()
 			c.removeRegistration(context.WithoutCancel(ctx), name)
 			c.event(Event{Level: "error", Runner: name, Text: "runner " + name + " could not start: " + err.Error()})
+			c.checkImage(ctx)
 			return err
 		}
 		c.mu.Lock()
@@ -889,6 +900,7 @@ func (c *Controller) Snapshot() Status {
 	s.Jobs = slices.Clone(c.jobs)
 	s.Events = slices.Clone(c.events)
 	s.Safeguards = c.safe
+	s.ImageMissing = c.imageMissingLocked()
 	s.Update = c.update
 	s.Safeguards.Queued = slices.Clone(c.safe.Queued)
 	return s

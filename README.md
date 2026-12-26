@@ -47,7 +47,9 @@ and IO priority than the host's other services.
   weekly for Ubuntu package updates; trigger one by hand with
   `curl -u x:$PASSWORD -X POST -H 'X-GHA-Runners: 1' http://127.0.0.1:8480/api/rebuild`.
 - **Safeguards:** restarting or redeploying the controller doesn't touch running jobs (it adopts
-  their runners on start). No new runners start while free disk is below a minimum. Jobs for these
+  their runners on start). A stopped container (`<scale set>-keep-image-…`) holds the current runner
+  image so that `docker image prune -a` leaves it alone; if the image disappears anyway, the
+  controller alerts, falls back to the configured image after a self-test, and rebuilds. No new runners start while free disk is below a minimum. Jobs for these
   labels that wait too long are reported, so capacity problems and label mistakes don't go unnoticed.
 - **Web UI:** sign in with the instance password for one live page: overall health with every reason
   it isn't plainly healthy, runners and waiting jobs with running times, job history with links to
